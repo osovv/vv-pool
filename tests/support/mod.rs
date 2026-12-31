@@ -178,6 +178,11 @@ impl Drop for Proc {
                 self.pid,
                 child.try_wait()
             );
+            if let Ok(text) = fs::read_to_string(&self.err_path)
+                && text.starts_with("vv-pool:")
+            {
+                eprintln!("diagnostic: {}", text.chars().take(240).collect::<String>());
+            }
         }
         if self.status.is_none()
             && let Some(mut child) = self.child.take()

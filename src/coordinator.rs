@@ -241,6 +241,24 @@ impl Queue {
 const SOCKET: &str = "control.sock";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+fn exchange(queue: &mut Queue, mut stream: UnixStream) -> Result<()> {
+    // BSD can inherit O_NONBLOCK from the listener. A short read between
+    // chunks must not discard a valid submission or close a client's pipe.
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    let mut buf = Vec::new();
+    BufReader::new(&stream).read_until(b'\n', &mut buf)?;
+    if !buf.ends_with(b"\n") {
+        return Ok(());
+    }
+    let response: std::result::Result<String, String> = serde_json::from_slice(&buf)
+        .map_err(|_| "invalid request".to_owned())
+        .and_then(|msg| queue.handle(msg).map_err(|e| e.to_string()));
+    serde_json::to_writer(&mut stream, &response)?;
+    Ok(())
+}
+
 pub fn serve(root: &Path) -> Result<()> {
     let Some(_guard) = lock(&root.join("coordinator.lock"))? else {
         return Ok(());
@@ -262,18 +280,20 @@ pub fn serve(root: &Path) -> Result<()> {
             );
         }
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
                 last = Instant::now();
-                stream.set_read_timeout(Some(TIMEOUT))?;
-                stream.set_write_timeout(Some(TIMEOUT))?;
-                let mut buf = Vec::new();
-                if BufReader::new(&stream).read_until(b'\n', &mut buf).is_err() {
-                    continue;
-                }
-                let response: std::result::Result<String, String> = serde_json::from_slice(&buf)
-                    .map_err(|_| "invalid request".to_owned())
-                    .and_then(|msg| queue.handle(msg).map_err(|e| e.to_string()));
-                let _ = serde_json::to_writer(&mut stream, &response);
+                // A disconnected peer must not tear down other clients' queue.
+                let _ = exchange(&mut queue, stream);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if queue.jobs.iter().all(|j| j.dir.join("quarantine").exists())
@@ -329,12 +349,14 @@ fn connect(root: &Path) -> Result<UnixStream> {
 }
 
 pub fn send(root: &Path, msg: &Message) -> Result<String> {
+    let mut data = serde_json::to_vec(msg)?;
+    data.push(b'\n');
     let mut stream = connect(root)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    let mut data = serde_json::to_vec(msg)?;
-    data.push(b'\n');
-    stream.write_all(&data)?;
+    stream
+        .write_all(&data)
+        .map_err(|e| anyhow::anyhow!("could not send coordinator request: {e}"))?;
     let reply: std::result::Result<String, String> =
         serde_json::from_reader(BufReader::new(stream))?;
     reply.map_err(anyhow::Error::msg)

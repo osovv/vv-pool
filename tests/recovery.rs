@@ -26,6 +26,33 @@ fn reply(stream: UnixStream) -> String {
 }
 
 #[test]
+fn incomplete_connections_do_not_drop_the_queue_or_split_a_request() {
+    use std::io::{ErrorKind, Read};
+    let fx = Fixture::new();
+    let mut daemon = coordinator(&fx);
+    for _ in 0..5 {
+        drop(send_line(&fx, b"\"Pi"));
+    }
+    let mut stream = send_line(&fx, b"\"Pi");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(250)))
+        .unwrap();
+    let mut buf = [0; 1];
+    let err = stream
+        .read(&mut buf)
+        .expect_err("server must await the rest of the line");
+    assert!(matches!(
+        err.kind(),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock
+    ));
+    stream.set_read_timeout(Some(SHORT)).unwrap();
+    stream.write_all(b"ng\"\n").unwrap();
+    assert_eq!(reply(stream), "ok");
+    assert!(daemon.is_running());
+    assert_eq!(reply(send_line(&fx, b"\"Ping\"\n")), "ok");
+}
+
+#[test]
 fn failed_restart_cannot_leave_queued_waiter_blocked_on_a_slot_io_error() {
     let fx = Fixture::new();
     unfinished(&fx, "", false);
