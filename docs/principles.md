@@ -1,0 +1,48 @@
+# Decisions and trade-offs
+
+## Prefer an extra run to a false pass
+
+The project opts in to sharing. If the checkout is dirty or a probe is
+inconclusive, use an ordinary slot. If a previously eligible checkout
+changes, report a stale result rather than validating different code.
+Endpoint checks cannot detect a change that was reverted between probes.
+Don't describe them as snapshot isolation.
+
+## Separate a request from a run
+
+A **request** belongs to a caller. A **run** is one attempt to execute a
+command. Ten requests can consume one slot. The first caller has no special
+right to cancel a shared run. A client timeout stops that client waiting;
+explicit run cancellation affects everyone. Drop unwanted queued work,
+but let a started shareable check finish even with no subscribers.
+
+## Preserve the command boundary
+
+Keep the original argument boundaries, working directory, environment and
+output streams. Put operator information in separate commands rather than
+mixing progress messages with machine-readable child output. If a feature
+needs terminal input, don't approximate it with a shared pipe: it falls
+outside the batch contract.
+
+## Prefer known ownership to fast recovery
+
+A disconnected socket does not prove a command stopped. A free lock after
+a supervisor crash does not prove its descendants exited. Reconcile
+durable intent before reusing capacity. When ownership is uncertain,
+explain the lost capacity instead of blindly resubmitting work or signaling
+a recycled process ID.
+
+## Retain evidence, not authority to reuse it
+
+Readers must be able to fall behind without slowing down the command.
+Keep output local, separate incomplete records from successful ones and
+respect retention limits. Historical output helps diagnose a failure;
+it never authorizes skipping a later check. Count avoided work from
+delivered outcomes, not from everyone who briefly subscribed.
+
+## Keep participation local and explicit
+
+The project decides which commands participate and which inputs matter.
+The machine owner sets the shared limit. Neither a checkout nor a particular
+caller gets an implicit bypass. Prefer a single binary and automatic
+coordination to a service the user must install or operate separately.

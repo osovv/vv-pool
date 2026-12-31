@@ -1,0 +1,348 @@
+use crate::{journal, model::*, runner, store::*};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    io::{BufRead, BufReader, ErrorKind, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Serialize, Deserialize)]
+pub enum Message {
+    Submit {
+        request: String,
+        spec: Spec,
+        key: Option<String>,
+    },
+    Cancel(String),
+    Ping,
+}
+
+struct Job {
+    run: Run,
+    dir: PathBuf,
+    // Arguments and environment never go to disk. Drop them on admission.
+    waiting: VecDeque<(String, Spec)>,
+}
+
+impl Job {
+    fn persist(&self) -> Result<()> {
+        save(&self.dir.join("run.json"), &self.run)
+    }
+    fn open(&self) -> bool {
+        !["closed", "cancel", "result.json", "quarantine"]
+            .iter()
+            .any(|f| self.dir.join(f).exists())
+    }
+
+    fn finished(&self) -> Result<bool> {
+        if self.dir.join("quarantine").exists() {
+            return Ok(false);
+        }
+        if self.dir.join("result.json").exists() {
+            return Ok(true);
+        }
+        if self.run.started_ms.is_none() || lock(&self.dir.join("slot"))?.is_none() {
+            return Ok(false);
+        }
+        if self.dir.join("result.json").exists() {
+            return Ok(true);
+        }
+        let intent = self.dir.join("intent");
+        if intent.exists() {
+            let boot = runner::boot_id();
+            if boot.is_empty() || fs::read_to_string(intent)? == boot {
+                File::create(self.dir.join("quarantine"))?;
+                failed(&self.dir, "lost")?;
+                return Ok(false);
+            }
+        }
+        failed(&self.dir, "lost")?;
+        Ok(true)
+    }
+}
+
+struct Queue {
+    root: PathBuf,
+    jobs: VecDeque<Job>,
+    limits: Limits,
+}
+
+impl Queue {
+    fn recover(root: &Path) -> Result<Self> {
+        let mut jobs = VecDeque::new();
+        for entry in fs::read_dir(root.join("runs"))? {
+            let dir = entry?.path();
+            if !dir.join("run.json").exists() {
+                continue;
+            }
+            if dir.join("quarantine").exists() {
+                let boot = runner::boot_id();
+                if !boot.is_empty() && fs::read_to_string(dir.join("intent"))? != boot {
+                    fs::remove_file(dir.join("quarantine"))?;
+                }
+            }
+            if dir.join("result.json").exists() && !dir.join("quarantine").exists() {
+                continue;
+            }
+            let run: Run = read(&dir.join("run.json"))?;
+            if run.started_ms.is_none() {
+                failed(&dir, "lost")?;
+            } else {
+                jobs.push_back(Job {
+                    dir,
+                    run,
+                    waiting: VecDeque::new(),
+                });
+            }
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            jobs,
+            limits: limits(root)?,
+        })
+    }
+
+    fn handle(&mut self, msg: Message) -> Result<String> {
+        match msg {
+            Message::Ping => Ok("ok".into()),
+            Message::Cancel(id) => {
+                let job = self
+                    .jobs
+                    .iter()
+                    .find(|j| {
+                        j.run.id == id
+                            && !j.dir.join("result.json").exists()
+                            && !j.dir.join("quarantine").exists()
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("run is not cancellable"))?;
+                File::create(job.dir.join("cancel"))?;
+                Ok(id)
+            }
+            Message::Submit { request, spec, key } => {
+                ensure!(
+                    valid_id(&request) && owner_alive(&self.root, &request),
+                    "request is no longer live"
+                );
+                let mapping = self.root.join("requests").join(format!("{request}.json"));
+                if mapping.exists() {
+                    return read(&mapping);
+                }
+                ensure!(!spec.argv.is_empty(), "missing command");
+                // The client probes immediately before submission; never run
+                // Git or hash an executable in the single admission loop.
+                let job = if let Some(job) = self
+                    .jobs
+                    .iter_mut()
+                    .find(|j| key.is_some() && j.run.key == key && j.open())
+                {
+                    job
+                } else {
+                    let id = id()?;
+                    let dir = self.root.join("runs").join(&id);
+                    fs::create_dir(&dir)?;
+                    fs::create_dir(dir.join("accepted"))?;
+                    fs::create_dir(dir.join("readers"))?;
+                    // Raw arguments may include access tokens.
+                    let command = Path::new(&spec.argv[0])
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(100)
+                        .collect();
+                    let run = Run {
+                        id,
+                        command,
+                        key,
+                        created_ms: now(),
+                        started_ms: None,
+                        requests: 0,
+                        slot: None,
+                    };
+                    self.jobs.push_back(Job {
+                        run,
+                        dir,
+                        waiting: VecDeque::new(),
+                    });
+                    self.jobs.back_mut().unwrap()
+                };
+                // Pin before acknowledging, even if a very short command
+                // finishes before this client gets to open the journal.
+                fs::hard_link(
+                    self.root.join("requests").join(&request),
+                    job.dir.join("readers").join(&request),
+                )?;
+                job.run.requests += 1;
+                job.persist()?;
+                save(&mapping, &job.run.id)?;
+                if job.run.started_ms.is_none() {
+                    job.waiting.push_back((request, spec))
+                }
+                Ok(job.run.id.clone())
+            }
+        }
+    }
+
+    fn tick(&mut self) -> Result<bool> {
+        let mut gc = false;
+        let mut slots = vec![true; self.limits.concurrency];
+        let mut i = 0;
+        while i < self.jobs.len() {
+            let job = &mut self.jobs[i];
+            if job.finished()? {
+                self.jobs.remove(i);
+                gc = true;
+                continue;
+            }
+            if let Some(slot) = job.run.slot {
+                if let Some(free) = slots.get_mut(slot) {
+                    *free = false
+                }
+            } else {
+                job.waiting.retain(|(req, _)| owner_alive(&self.root, req));
+                if job.waiting.is_empty() || job.dir.join("cancel").exists() {
+                    failed(&job.dir, "cancelled")?;
+                    self.jobs.remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let mut capacity = self
+            .limits
+            .concurrency
+            .saturating_sub(self.jobs.iter().filter(|j| j.run.slot.is_some()).count());
+        for job in &mut self.jobs {
+            if capacity == 0 {
+                break;
+            }
+            if job.run.slot.is_some() {
+                continue;
+            }
+            let Some((owner, spec)) = job.waiting.pop_front() else {
+                continue;
+            };
+            let slot = slots.iter().position(|f| *f).unwrap();
+            slots[slot] = false;
+            capacity -= 1;
+            job.run.slot = Some(slot);
+            job.run.started_ms = Some(now());
+            job.persist()?;
+            job.waiting.clear();
+            // If launch is interrupted, reconcile from the inherited lock and
+            // durable intent next tick. Never submit the same attempt twice.
+            if runner::launch(&self.root, &job.run, &owner, &spec, self.limits.per_run).is_err() {
+                File::create(job.dir.join("closed"))?;
+            }
+        }
+        Ok(gc)
+    }
+}
+
+const SOCKET: &str = "control.sock";
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn serve(root: &Path) -> Result<()> {
+    let Some(_guard) = lock(&root.join("coordinator.lock"))? else {
+        return Ok(());
+    };
+    let mut queue = Queue::recover(root)?;
+    let _ = fs::remove_file(SOCKET);
+    let listener = UnixListener::bind(SOCKET)?;
+    listener.set_nonblocking(true)?;
+    let mut last = Instant::now();
+    let mut clean = true;
+    loop {
+        if queue.tick()? || clean {
+            clean = false;
+            last = Instant::now();
+            let _ = journal::gc(
+                &root.join("runs"),
+                queue.limits.retention,
+                queue.limits.total,
+            );
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                last = Instant::now();
+                stream.set_read_timeout(Some(TIMEOUT))?;
+                stream.set_write_timeout(Some(TIMEOUT))?;
+                let mut buf = Vec::new();
+                if BufReader::new(&stream).read_until(b'\n', &mut buf).is_err() {
+                    continue;
+                }
+                let response: std::result::Result<String, String> = serde_json::from_slice(&buf)
+                    .map_err(|_| "invalid request".to_owned())
+                    .and_then(|msg| queue.handle(msg).map_err(|e| e.to_string()));
+                let _ = serde_json::to_writer(&mut stream, &response);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if queue.jobs.iter().all(|j| j.dir.join("quarantine").exists())
+                    && last.elapsed() > Duration::from_secs(3)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let _ = fs::remove_file(SOCKET);
+    // Retry collection for fast commands whose readers were still draining
+    // when the result appeared.
+    let _ = journal::gc(
+        &root.join("runs"),
+        queue.limits.retention,
+        queue.limits.total,
+    );
+    Ok(())
+}
+
+fn connect(root: &Path) -> Result<UnixStream> {
+    let socket = root.join(SOCKET);
+    if let Ok(stream) = UnixStream::connect(&socket) {
+        return Ok(stream);
+    }
+    let started = Instant::now();
+    let mut launched = false;
+    loop {
+        if !launched
+            && let Some(_startup) = lock(&root.join("startup.lock"))?
+            && let Some(guard) = lock(&root.join("coordinator.lock"))?
+        {
+            drop(guard);
+            limits(root)?;
+            let mut child = internal(root, "__coordinate")?.spawn()?;
+            launched = true;
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(5),
+            "cannot start coordinator (check home path and permissions)"
+        );
+        thread::sleep(Duration::from_millis(20));
+        if let Ok(stream) = UnixStream::connect(&socket) {
+            return Ok(stream);
+        }
+    }
+}
+
+pub fn send(root: &Path, msg: &Message) -> Result<String> {
+    let mut stream = connect(root)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    let mut data = serde_json::to_vec(msg)?;
+    data.push(b'\n');
+    stream.write_all(&data)?;
+    let reply: std::result::Result<String, String> =
+        serde_json::from_reader(BufReader::new(stream))?;
+    reply.map_err(anyhow::Error::msg)
+}
