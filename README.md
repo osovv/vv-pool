@@ -13,6 +13,9 @@ cargo install --locked --git https://github.com/osovv/vv-pool
 ```
 
 The coordinator starts automatically. Try `vv-pool -- cargo build`.
+Callers with the same `HOME` share one pool even with different XDG
+profiles. Check `vv-pool paths` or set `VV_POOL_HOME` for a separate pool.
+
 Use `vv-pool -h` for a summary, `vv-pool --help` for examples and
 settings, or `vv-pool help logs` for a specific command.
 

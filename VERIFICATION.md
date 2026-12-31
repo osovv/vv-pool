@@ -25,11 +25,15 @@ Check both platform jobs before treating process handling as portable.
 | Does output outlive a reader? | `--test logs` | Compare binary stdout and stderr separately, including replay after exit |
 | Who owns cancellation? | `--test lifecycle` | Interrupt a caller and check the remaining clients and descendants |
 | Is recovery safe? | `--test recovery` | Kill a fixture process, then check admission and physical starts |
-| Are settings, state and logs isolated? | `--test contracts` | Compare XDG overrides and defaults; remove cached output and verify the exit code survives |
+| Which callers share a pool? | `--test paths` | Vary XDG profiles across worktrees; compare physical starts, child environments and explicit isolation |
+| Are settings, state and logs separate? | `--test contracts` | Use conflicting XDG settings; remove cached output and verify the exit code survives |
 
 Use the built CLI and real storage for interactions. Test algorithmic cases
 such as journal framing directly. Keep each fixture in a fresh private
-`VV_POOL_HOME` outside its Git checkout. Use barriers with deadlines to
+`VV_POOL_HOME` outside its Git checkout. For default discovery tests only,
+clear the inherited environment and supply a disposable absolute `HOME`
+before invoking the binary. Changing XDG variables alone is not isolation.
+Use barriers with deadlines to
 establish overlap. Observe starts independently of the scheduler's own
 counters. Check the nearest case that must **not** share. Don't infer
 general race freedom from one schedule or snapshot isolation from clean

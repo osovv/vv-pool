@@ -94,8 +94,6 @@ Force takes precedence. Neither bypass skips the concurrency limit. A new
 successful attempt refreshes the cache if the script specifies `--cache`.
 These three variables are consumed by the wrapper, not passed to the child
 or included in its identity. Diagnostics aren't recorded in the journal.
-When upgrading, let the old coordinator go idle and exit first: it cannot
-honor the new request options.
 
 ## Inspect work from another shell
 
@@ -132,20 +130,39 @@ checkout. Normal exit codes pass through, signals return 128 + signal.
 Wrapper failures are nonzero; use diagnostics and `inspect` to distinguish
 them from a command that used the same exit code.
 
-## Storage and recovery
+## Which pool am I using?
 
-| Contents | Directory | Default |
-|---|---|---|
-| `config.toml` | `$XDG_CONFIG_HOME/vv-pool` | `~/.config/vv-pool` |
-| History, locks and coordinator socket | `$XDG_DATA_HOME/vv-pool` | `~/.local/share/vv-pool` |
-| Removable output journals | `$XDG_CACHE_HOME/vv-pool` | `~/.cache/vv-pool` |
+Run `vv-pool paths` in each terminal, or `vv-pool paths --json` for a
+version 1 object with `mode`, `config`, `data`, `cache` and `socket`.
+This prints the selected locations without creating directories, reading
+settings or contacting a coordinator. Use `status` to see active work.
 
-Use absolute XDG paths. Relative or empty values fall back to the defaults.
-Set `VV_POOL_HOME` to a short absolute directory on a local filesystem to
-override all three locations for a disposable pool. Use the same
-pool only within one trusted user and execution environment. Neither the
+By default, one trusted user with the same absolute `HOME` on one machine
+shares a pool. Application-specific `XDG_*` variables do not select it.
+
+| Contents | Default location |
+|---|---|
+| Configuration | `$HOME/.config/vv-pool/config.toml` |
+| History, locks and coordinator socket | `$HOME/.local/share/vv-pool` |
+| Removable output journals | `$HOME/.cache/vv-pool` |
+
+Commands keep the submitting environment's XDG values. A shared check
+executes only once, in one caller's environment. If the check reads
+profile-specific data, declare e.g. `dedupe.env = ["XDG_DATA_HOME"]`
+in `vv-pool.toml`. Different values then prevent sharing a result without
+splitting the queue.
+
+To isolate a pool, set `VV_POOL_HOME` to a different private absolute
+directory on a local filesystem. This takes precedence over `HOME` and
+keeps `config.toml`, history, the socket and per-run journals under that
+directory. A missing `HOME` requires an override. Empty or relative values
+for the selected root fail instead of falling back to another pool.
+
+Use the same pool only within one trusted execution environment. Neither the
 socket nor the directory isolates mutually untrusted processes under the
 same account. Logs can contain secrets. No logs are uploaded.
+
+## Storage and recovery
 
 Optional `~/.config/vv-pool/config.toml` (defaults shown):
 

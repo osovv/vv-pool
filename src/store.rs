@@ -20,18 +20,36 @@ pub fn valid_id(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-fn location(variable: &str, fallback: &str) -> Result<PathBuf> {
-    if let Some(dir) = env::var_os("VV_POOL_HOME") {
-        return Ok(PathBuf::from(dir));
+pub const SOCKET: &str = "control.sock";
+
+pub struct Paths {
+    pub config: PathBuf,
+    pub data: PathBuf,
+    // Explicit pools keep journals inside their run directories.
+    pub cache: Option<PathBuf>,
+}
+
+impl Paths {
+    // Discovery must also work before the first run, without creating files.
+    // A caller's XDG profile is a command input, not a pool identity.
+    pub fn resolve() -> Result<Self> {
+        if let Some(dir) = env::var_os("VV_POOL_HOME") {
+            let data = PathBuf::from(dir);
+            ensure!(data.is_absolute(), "VV_POOL_HOME must be an absolute path");
+            return Ok(Self {
+                config: data.join("config.toml"),
+                data,
+                cache: None,
+            });
+        }
+        let home = PathBuf::from(env::var_os("HOME").context("HOME is unset")?);
+        ensure!(home.is_absolute(), "HOME must be an absolute path");
+        Ok(Self {
+            config: home.join(".config/vv-pool/config.toml"),
+            data: home.join(".local/share/vv-pool"),
+            cache: Some(home.join(".cache/vv-pool")),
+        })
     }
-    let base = match env::var_os(variable)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        Some(dir) => dir,
-        None => PathBuf::from(env::var_os("HOME").context("HOME is unset")?).join(fallback),
-    };
-    Ok(base.join("vv-pool"))
 }
 
 fn private(root: &Path) -> Result<()> {
@@ -48,7 +66,7 @@ fn private(root: &Path) -> Result<()> {
 }
 
 pub fn home() -> Result<PathBuf> {
-    let root = location("XDG_DATA_HOME", ".local/share")?;
+    let root = Paths::resolve()?.data;
     private(&root)?;
     for sub in ["runs", "requests"] {
         fs::create_dir_all(root.join(sub))?;
@@ -56,12 +74,9 @@ pub fn home() -> Result<PathBuf> {
     Ok(root)
 }
 
-// Keep the journal location stable across coordinator restarts, including
-// callers with different cache settings. Deleting cache files cannot remove
-// a run's ownership lock, cancellation request or terminal status.
+// Evicting a journal must leave ownership, cancellation and status intact.
 pub fn prepare_journal(dir: &Path) -> Result<()> {
-    if env::var_os("VV_POOL_HOME").is_none() {
-        let cache = location("XDG_CACHE_HOME", ".cache")?;
+    if let Some(cache) = Paths::resolve()?.cache {
         private(&cache)?;
         std::os::unix::fs::symlink(cache, dir.join("cache"))?;
     }
@@ -143,13 +158,7 @@ pub fn internal(root: &Path, name: &str) -> Result<Command> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for k in [
-        "HOME",
-        "VV_POOL_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-    ] {
+    for k in ["HOME", "VV_POOL_HOME"] {
         if let Some(v) = env::var_os(k) {
             cmd.env(k, v);
         }
@@ -212,7 +221,7 @@ pub const TIME_UNITS: [(&str, u64); 4] = [
 ];
 
 pub fn limits() -> Result<Limits> {
-    let path = location("XDG_CONFIG_HOME", ".config")?.join("config.toml");
+    let path = Paths::resolve()?.config;
     let cfg: Config = match fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),

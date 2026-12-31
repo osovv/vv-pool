@@ -84,6 +84,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Show pool locations without starting the coordinator or creating files.
+    #[command(after_long_help=help::PATHS)]
+    Paths {
+        /// Write a version 1 JSON object with the mode and resolved paths.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show active and queued runs.
     #[command(after_long_help=help::STATUS)]
     Status {
@@ -215,6 +222,7 @@ fn client(cli: Cli, mask: u32) -> Result<i32> {
     if let Some(action) = cli.action {
         match action {
             Action::Help { command } => return show_help(command.as_deref()),
+            Action::Paths { json } => report::paths(json)?,
             Action::Status { json } => report::show(&home()?, "status", None, json)?,
             Action::Runs { json } => report::show(&home()?, "runs", None, json)?,
             Action::Stats { json } => report::show(&home()?, "stats", None, json)?,

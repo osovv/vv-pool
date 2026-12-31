@@ -283,7 +283,6 @@ impl Queue {
     }
 }
 
-const SOCKET: &str = "control.sock";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn exchange(queue: &mut Queue, mut stream: UnixStream) -> Result<()> {
@@ -309,8 +308,9 @@ pub fn serve(root: &Path) -> Result<()> {
         return Ok(());
     };
     let mut queue = Queue::recover(root)?;
-    let _ = fs::remove_file(SOCKET);
-    let listener = UnixListener::bind(SOCKET)?;
+    let socket = root.join(SOCKET);
+    let _ = fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
     let mut last = Instant::now();
     let mut clean = true;
@@ -351,7 +351,7 @@ pub fn serve(root: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    let _ = fs::remove_file(SOCKET);
+    let _ = fs::remove_file(socket);
     // Retry collection for fast commands whose readers were still draining
     // when the result appeared.
     let _ = journal::gc(

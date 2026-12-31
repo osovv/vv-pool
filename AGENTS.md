@@ -15,5 +15,6 @@ pair that must not. For output changes, check both streams, a late reader
 and early disconnection. For CLI changes, keep the documented JSON and
 exit conventions in sync with the implementation and tests.
 
-Do not use the developer's default pool for experiments. Never cancel a
-run that the test did not create.
+Do not use the developer's default pool for experiments. Set a temporary
+`VV_POOL_HOME` or, for discovery tests, a temporary `HOME`. XDG settings
+do not isolate a pool. Never cancel a run that the test did not create.

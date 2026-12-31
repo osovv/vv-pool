@@ -134,17 +134,14 @@ fn xdg(home: &Path, defaults: bool) -> Command {
 }
 
 #[test]
-fn xdg_settings_history_and_expendable_output_are_separate() {
-    for (defaults, config, state, cache) in [
-        (true, ".config", ".local/share", ".cache"),
-        (false, "conf", "data", "cache"),
-    ] {
+fn settings_history_and_expendable_output_use_home_with_or_without_xdg() {
+    for defaults in [true, false] {
         let tmp = tempfile::Builder::new()
             .prefix("vp")
             .tempdir_in("/tmp")
             .unwrap();
         let home = tmp.path();
-        let config = home.join(config).join("vv-pool");
+        let config = home.join(".config/vv-pool");
         fs::create_dir_all(&config).unwrap();
         let settings = config.join("config.toml");
         fs::write(&settings, "[pool]\nconcurrency=0\n").unwrap();
@@ -152,6 +149,9 @@ fn xdg_settings_history_and_expendable_output_are_separate() {
         assert_eq!(out.status.code(), Some(125));
         assert!(String::from_utf8_lossy(&out.stderr).contains("concurrency"));
         fs::write(settings, "[pool]\nconcurrency=1\n").unwrap();
+        let other = home.join("conf/vv-pool");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("config.toml"), "[pool]\nconcurrency=0\n").unwrap();
         let out = xdg(home, defaults)
             .arg("--id-file")
             .arg(home.join("id"))
@@ -167,16 +167,13 @@ fn xdg_settings_history_and_expendable_output_are_separate() {
         );
         let id = fs::read_to_string(home.join("id")).unwrap();
         let id = id.trim();
-        let run = home.join(state).join("vv-pool/runs").join(id);
+        let run = home.join(".local/share/vv-pool/runs").join(id);
         assert!(run.join("result.json").is_file());
         assert!(!home.join(".vv-pool").exists());
-        let journal = home
-            .join(cache)
-            .join("vv-pool")
-            .join(format!("{id}.journal"));
+        let journal = home.join(".cache/vv-pool").join(format!("{id}.journal"));
         assert!(journal.is_file());
         assert_eq!(
-            xdg(home, defaults)
+            xdg(home, !defaults)
                 .args(["logs", id])
                 .output()
                 .unwrap()

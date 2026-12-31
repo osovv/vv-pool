@@ -1,5 +1,5 @@
 use crate::model::{Outcome, Receipt, Run, now};
-use crate::store::read;
+use crate::store::{Paths, SOCKET, read};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
@@ -174,6 +174,33 @@ fn emit(json_output: bool, value: &Value, human: &str) -> anyhow::Result<()> {
     stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
+}
+
+pub fn paths(json_output: bool) -> anyhow::Result<()> {
+    let Paths {
+        config,
+        data,
+        cache,
+    } = Paths::resolve()?;
+    let mode = if cache.is_some() {
+        "default"
+    } else {
+        "override"
+    };
+    let cache = cache.as_ref().unwrap_or(&data);
+    let socket = data.join(SOCKET);
+    let human = format!(
+        "mode: {mode}\nconfig: {}\ndata: {}\ncache: {}\nsocket: {}",
+        config.display(),
+        data.display(),
+        cache.display(),
+        socket.display()
+    );
+    let value = json!({
+        "version":1,"mode":mode,"config":config.to_str(),"data":data.to_str(),
+        "cache":cache.to_str(),"socket":socket.to_str()
+    });
+    emit(json_output, &value, &human)
 }
 
 fn show_list(entries: &[Entry], mode: &str, json_output: bool) -> anyhow::Result<()> {

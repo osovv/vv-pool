@@ -327,7 +327,7 @@ impl Fixture {
         (proc, reader, writer)
     }
 
-    fn capture(&self, mut cmd: Command, stdout: Option<Stdio>) -> Proc {
+    pub(super) fn capture(&self, mut cmd: Command, stdout: Option<Stdio>) -> Proc {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let out_path = self.work.join("io").join(format!("stdout-{n}"));
         let err_path = self.work.join("io").join(format!("stderr-{n}"));

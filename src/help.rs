@@ -43,16 +43,17 @@ Configuration:
   independent clones and dedupe.env = ["CI"] to track relevant variables.
   Linked worktrees share project identity automatically.
 
-  $XDG_CONFIG_HOME/vv-pool/config.toml  (default ~/.config/vv-pool/config.toml)
+  $HOME/.config/vv-pool/config.toml
     [pool]
     concurrency = 2
     [logs]
     retention = "7d"
     max_size = "2GiB"
     max_run_size = "1GiB"
-  Settings load at coordinator startup. History: $XDG_DATA_HOME/vv-pool
-  (~/.local/share/vv-pool). Logs: $XDG_CACHE_HOME/vv-pool (~/.cache/vv-pool).
+  Settings load at coordinator startup. History: ~/.local/share/vv-pool.
+  Logs: ~/.cache/vv-pool. One HOME shares one pool across XDG profiles.
   VV_POOL_HOME overrides all three with one private absolute directory.
+  Use vv-pool paths to check which locations a caller will use.
   Logs stay local and may contain secrets. Exceeding max_run_size stops
   the command and marks the result incomplete (125).
 
@@ -65,6 +66,21 @@ Exit and cancellation:
   Use vv-pool cancel ID to stop a run for everyone.
 
 See also: vv-pool help NAME for examples and exit behavior of each command."#;
+
+pub const PATHS: &str = r#"Compare these paths across terminals to check which pool each uses.
+The same user and HOME share one local pool regardless of XDG settings.
+VV_POOL_HOME selects a separate pool with config.toml, data and logs under
+one root. In override mode, journals live inside individual run directories.
+
+Examples:
+  vv-pool paths
+  vv-pool paths --json
+  VV_POOL_HOME="$HOME/test-pool" vv-pool paths
+
+Exit: 0 prints the resolved locations, not a check that they exist or that
+a coordinator is running. An unset, empty or relative HOME without an override,
+or an empty or relative VV_POOL_HOME, returns 125.
+See also: status for active work, runs for history."#;
 
 pub const STATUS: &str = r#"Each row is one run, not one caller. REQUESTS counts subscriptions, not
 currently connected clients. WAIT_MS and DURATION_MS are in milliseconds.

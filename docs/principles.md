@@ -1,5 +1,13 @@
 # Decisions and trade-offs
 
+## Share capacity across application profiles
+
+The pool belongs to the user, not the application that starts it. Callers
+with the same local home share one limit and history. Changing an XDG
+profile must not create more slots or change the coordinator's settings.
+Keep that profile intact for the command itself. If it affects a check,
+include it in the check's identity, not the pool's identity.
+
 ## Prefer an extra run to a false pass
 
 The project opts in to sharing. If the checkout is dirty or a probe is
