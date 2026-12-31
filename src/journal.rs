@@ -11,7 +11,6 @@ use anyhow::{Context, Result, bail};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -103,13 +102,6 @@ fn read_result(dir: &Path) -> Result<Option<Outcome>> {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
     }
-}
-
-fn lock_shared(file: &File) -> Result<()> {
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
 }
 
 fn matches_filter(filter: Option<bool>, tag: u8) -> bool {
@@ -284,7 +276,7 @@ pub fn replay(
         if file.is_none() {
             match File::open(&journal_path) {
                 Ok(f) => {
-                    lock_shared(&f)?;
+                    f.lock_shared()?;
                     file = Some(f);
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -473,13 +465,10 @@ fn try_remove_journal(dir: &Path) -> Result<bool> {
             return Err(err).with_context(|| format!("open journal {} for gc", path.display()));
         }
     };
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        let raw = err.raw_os_error().unwrap_or(0);
-        if raw == libc::EWOULDBLOCK || raw == libc::EINTR || raw == libc::EACCES {
-            return Ok(false);
-        }
-        return Err(err.into());
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(err) => return Err(err.into()),
     }
     let file_meta = file.metadata()?;
     let path_meta = match fs::symlink_metadata(path) {
@@ -891,11 +880,13 @@ mod tests {
         let dir = make_run(&runs, "read", Some(model::now()), b"data");
         let journal = dir.join(JOURNAL_FILE);
         let reader = File::open(&journal).unwrap();
-        lock_shared(&reader).unwrap();
+        reader.lock_shared().unwrap();
 
         gc(&runs, 0, 0).unwrap();
         assert!(journal.exists());
-        drop(reader);
+        // Other tests fork Git processes concurrently. Closing our descriptor
+        // need not release a lock until every forked copy has reached exec.
+        reader.unlock().unwrap();
 
         gc(&runs, 0, 0).unwrap();
         assert!(!journal.exists());

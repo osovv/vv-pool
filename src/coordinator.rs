@@ -30,6 +30,37 @@ struct Job {
 }
 
 impl Job {
+    fn new(root: &Path, spec: &Spec, key: Option<String>) -> Result<Self> {
+        let id = id()?;
+        let dir = root.join("runs").join(&id);
+        fs::create_dir(&dir)?;
+        prepare_journal(&dir)?;
+        fs::create_dir(dir.join("accepted"))?;
+        fs::create_dir(dir.join("readers"))?;
+        // Raw arguments may include access tokens.
+        let command = Path::new(&spec.argv[0])
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        let run = Run {
+            id,
+            command,
+            key,
+            created_ms: now(),
+            started_ms: None,
+            requests: 0,
+        };
+        Ok(Self {
+            run,
+            dir,
+            waiting: VecDeque::new(),
+        })
+    }
+
     fn persist(&self) -> Result<()> {
         save(&self.dir.join("run.json"), &self.run)
     }
@@ -144,35 +175,7 @@ impl Queue {
                 {
                     job
                 } else {
-                    let id = id()?;
-                    let dir = self.root.join("runs").join(&id);
-                    fs::create_dir(&dir)?;
-                    prepare_journal(&dir)?;
-                    fs::create_dir(dir.join("accepted"))?;
-                    fs::create_dir(dir.join("readers"))?;
-                    // Raw arguments may include access tokens.
-                    let command = Path::new(&spec.argv[0])
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(100)
-                        .collect();
-                    let run = Run {
-                        id,
-                        command,
-                        key,
-                        created_ms: now(),
-                        started_ms: None,
-                        requests: 0,
-                        slot: None,
-                    };
-                    self.jobs.push_back(Job {
-                        run,
-                        dir,
-                        waiting: VecDeque::new(),
-                    });
+                    self.jobs.push_back(Job::new(&self.root, &spec, key)?);
                     self.jobs.back_mut().unwrap()
                 };
                 // Pin before acknowledging, even if a very short command
@@ -194,7 +197,7 @@ impl Queue {
 
     fn tick(&mut self) -> Result<bool> {
         let mut gc = false;
-        let mut slots = vec![true; self.limits.concurrency];
+        let mut capacity = self.limits.concurrency;
         let mut i = 0;
         while i < self.jobs.len() {
             let job = &mut self.jobs[i];
@@ -203,10 +206,9 @@ impl Queue {
                 gc = true;
                 continue;
             }
-            if let Some(slot) = job.run.slot {
-                if let Some(free) = slots.get_mut(slot) {
-                    *free = false
-                }
+            if job.run.started_ms.is_some() {
+                // Includes quarantines and runs recovered under a lower limit.
+                capacity = capacity.saturating_sub(1);
             } else {
                 job.waiting.retain(|(req, _)| owner_alive(&self.root, req));
                 if job.waiting.is_empty() || job.dir.join("cancel").exists() {
@@ -217,21 +219,12 @@ impl Queue {
             }
             i += 1;
         }
-        let mut capacity = self
-            .limits
-            .concurrency
-            .saturating_sub(self.jobs.iter().filter(|j| j.run.slot.is_some()).count());
-        for job in &mut self.jobs {
-            if capacity == 0 {
-                break;
-            }
-            if job.run.slot.is_some() {
-                continue;
-            }
-            let slot = slots.iter().position(|f| *f).unwrap();
-            slots[slot] = false;
-            capacity -= 1;
-            job.run.slot = Some(slot);
+        for job in self
+            .jobs
+            .iter_mut()
+            .filter(|j| j.run.started_ms.is_none())
+            .take(capacity)
+        {
             job.run.started_ms = Some(now());
             job.persist()?;
             let candidates = std::mem::take(&mut job.waiting);

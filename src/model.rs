@@ -48,7 +48,6 @@ pub struct Run {
     pub created_ms: u64,
     pub started_ms: Option<u64>,
     pub requests: u64,
-    pub slot: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

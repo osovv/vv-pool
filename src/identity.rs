@@ -18,33 +18,23 @@ use std::process::{Command, Output, Stdio};
 
 const KEY_ENCODING_VERSION: &[u8] = b"vv-pool identity v1";
 
-#[derive(Default)]
-struct ConfigData {
-    project_id: Option<Vec<u8>>,
-    env_names: Vec<Vec<u8>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct FileConfig {
-    #[serde(default)]
-    project: Option<ProjectSection>,
-    #[serde(default)]
-    dedupe: Option<DedupeSection>,
+    project: ProjectSection,
+    dedupe: DedupeSection,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectSection {
-    #[serde(default)]
     id: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct DedupeSection {
-    #[serde(default)]
-    env: Option<Vec<String>>,
+    env: Vec<String>,
 }
 
 /// Return the dedupe identity for `spec`, or `None` when the request must run
@@ -53,16 +43,7 @@ struct DedupeSection {
 pub fn key(spec: &Spec) -> Option<String> {
     let env = collect_env(spec)?;
 
-    if spec.argv.is_empty() {
-        return None;
-    }
-    for arg in &spec.argv {
-        let bytes = arg.as_bytes();
-        if bytes.contains(&0) {
-            return None;
-        }
-    }
-    if spec.argv[0].as_bytes().is_empty() {
+    if spec.argv.first()?.is_empty() || spec.argv.iter().any(|a| a.as_bytes().contains(&0)) {
         return None;
     }
 
@@ -94,22 +75,16 @@ pub fn key(spec: &Spec) -> Option<String> {
         return None;
     }
 
-    let out = run_git(&git, &cwd, &spec.env, &["rev-parse", "--show-toplevel"])?;
-    if !out.status.success() {
-        return None;
-    }
-    let toplevel_raw = path_from_git_line(&out.stdout, false)?;
-    let toplevel_path = if toplevel_raw.is_absolute() {
-        toplevel_raw
-    } else {
-        cwd.join(toplevel_raw)
+    let git_dir = |flag: &str| {
+        let out = run_git(&git, &cwd, &spec.env, &["rev-parse", flag])?;
+        let path = out.stdout.strip_suffix(b"\n")?;
+        if !out.status.success() || path.is_empty() {
+            return None;
+        }
+        let dir = cwd.join(OsStr::from_bytes(path)).canonicalize().ok()?;
+        dir.is_dir().then_some(dir)
     };
-    let toplevel = fs::canonicalize(toplevel_path).ok()?;
-    if !toplevel.is_dir() {
-        return None;
-    }
-
-    let common_dir = git_common_dir(&git, &cwd, &spec.env)?;
+    let toplevel = git_dir("--show-toplevel")?;
 
     let head = read_head(&git, &cwd, &spec.env)?;
 
@@ -160,14 +135,17 @@ pub fn key(spec: &Spec) -> Option<String> {
     let mut encoded = Vec::new();
     push_bytes(&mut encoded, KEY_ENCODING_VERSION);
     encoded.extend(spec.mask.to_be_bytes());
-    match &config.project_id {
+    match &config.project.id {
         Some(id) => {
             encoded.push(b'E');
-            push_bytes(&mut encoded, id);
+            push_bytes(&mut encoded, id.as_bytes());
         }
         None => {
             encoded.push(b'D');
-            push_bytes(&mut encoded, common_dir.as_os_str().as_bytes());
+            push_bytes(
+                &mut encoded,
+                git_dir("--git-common-dir")?.as_os_str().as_bytes(),
+            );
         }
     }
     push_bytes(&mut encoded, &head);
@@ -186,10 +164,10 @@ pub fn key(spec: &Spec) -> Option<String> {
         &toplevel,
     );
 
-    encoded.extend((config.env_names.len() as u64).to_be_bytes());
-    for name in &config.env_names {
-        push_bytes(&mut encoded, name);
-        match env.get(name.as_slice()) {
+    encoded.extend((config.dedupe.env.len() as u64).to_be_bytes());
+    for name in &config.dedupe.env {
+        push_bytes(&mut encoded, name.as_bytes());
+        match env.get(name.as_bytes()) {
             None => encoded.push(0),
             Some(value) => {
                 encoded.push(1);
@@ -206,16 +184,7 @@ pub fn key(spec: &Spec) -> Option<String> {
         }
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(&encoded);
-    let digest = hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(64);
-    for byte in digest {
-        result.push(HEX[(byte >> 4) as usize] as char);
-        result.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    Some(result)
+    Some(format!("{:x}", Sha256::digest(encoded)))
 }
 
 fn collect_env(spec: &Spec) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
@@ -245,51 +214,25 @@ fn collect_env(spec: &Spec) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
     Some(env)
 }
 
-fn read_config(root: &Path) -> Option<ConfigData> {
+fn read_config(root: &Path) -> Option<FileConfig> {
     let path = root.join("vv-pool.toml");
     match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Some(ConfigData::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(FileConfig::default()),
         Err(_) => return None,
         Ok(_) => {}
     }
-    let bytes = fs::read(&path).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let parsed: FileConfig = toml::from_str(text).ok()?;
-
-    let project_id = match parsed.project {
-        Some(section) => match section.id {
-            Some(id) if !id.is_empty() => Some(id.into_bytes()),
-            Some(_) => return None,
-            None => None,
-        },
-        None => None,
-    };
-
-    let mut env_names = Vec::new();
-    if let Some(dedupe) = parsed.dedupe
-        && let Some(names) = dedupe.env
+    let mut config: FileConfig = toml::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let names = &mut config.dedupe.env;
+    names.sort();
+    if config.project.id.as_deref() == Some("")
+        || names
+            .iter()
+            .any(|name| name.is_empty() || name.contains(['=', '\0']))
+        || names.windows(2).any(|pair| pair[0] == pair[1])
     {
-        for name in names {
-            let bytes = name.into_bytes();
-            if !valid_env_name(&bytes) {
-                return None;
-            }
-            env_names.push(bytes);
-        }
-    }
-    env_names.sort();
-    if env_names.windows(2).any(|pair| pair[0] == pair[1]) {
         return None;
     }
-
-    Some(ConfigData {
-        project_id,
-        env_names,
-    })
-}
-
-fn valid_env_name(name: &[u8]) -> bool {
-    !name.is_empty() && !name.contains(&b'=') && !name.contains(&0)
+    Some(config)
 }
 
 fn run_git(git: &Path, cwd: &Path, env: &[(OsString, OsString)], args: &[&str]) -> Option<Output> {
@@ -308,10 +251,7 @@ fn run_git(git: &Path, cwd: &Path, env: &[(OsString, OsString)], args: &[&str]) 
         .arg("core.fsmonitor=false")
         .arg("-c")
         .arg("core.untrackedCache=false");
-    for arg in args {
-        command.arg(arg);
-    }
-    command.output().ok()
+    command.args(args).output().ok()
 }
 
 fn read_head(git: &Path, cwd: &Path, env: &[(OsString, OsString)]) -> Option<Vec<u8>> {
@@ -319,55 +259,11 @@ fn read_head(git: &Path, cwd: &Path, env: &[(OsString, OsString)]) -> Option<Vec
     if !out.status.success() {
         return None;
     }
-    let head = strip_one_newline(&out.stdout)?;
+    let head = out.stdout.strip_suffix(b"\n")?;
     if !is_hex_oid(head) {
         return None;
     }
     Some(head.to_vec())
-}
-
-fn git_common_dir(git: &Path, cwd: &Path, env: &[(OsString, OsString)]) -> Option<PathBuf> {
-    let out = run_git(
-        git,
-        cwd,
-        env,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let raw = if out.status.success() {
-        path_from_git_line(&out.stdout, false)?
-    } else {
-        // Fallback for Git versions without --path-format.
-        let fallback = run_git(git, cwd, env, &["rev-parse", "--git-common-dir"])?;
-        if !fallback.status.success() {
-            return None;
-        }
-        let path = path_from_git_line(&fallback.stdout, false)?;
-        if path.is_absolute() {
-            path
-        } else {
-            cwd.join(path)
-        }
-    };
-    let canonical = fs::canonicalize(raw).ok()?;
-    if !canonical.is_dir() {
-        return None;
-    }
-    Some(canonical)
-}
-
-fn path_from_git_line(stdout: &[u8], allow_empty: bool) -> Option<PathBuf> {
-    let raw = strip_one_newline(stdout)?;
-    if raw.contains(&0) {
-        return None;
-    }
-    if raw.is_empty() && !allow_empty {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_vec(raw.to_vec())))
-}
-
-fn strip_one_newline(bytes: &[u8]) -> Option<&[u8]> {
-    bytes.strip_suffix(b"\n")
 }
 
 fn is_hex_oid(value: &[u8]) -> bool {
@@ -396,28 +292,19 @@ fn reject_true_config(
 }
 
 fn probe_index(git: &Path, cwd: &Path, env: &[(OsString, OsString)]) -> Option<()> {
-    let out = run_git(git, cwd, env, &["ls-files", "-v", "-z", "--full-name"])?;
+    let out = run_git(
+        git,
+        cwd,
+        env,
+        &["ls-files", "-v", "--stage", "-z", "--full-name"],
+    )?;
     if !out.status.success() {
         return None;
     }
-    let flags = split_z_records(&out.stdout)?;
-    for record in &flags {
+    for record in split_z_records(&out.stdout)? {
         // Only plain cached entries are allowed: no skip-worktree (S),
         // assume-unchanged (lowercase), unmerged or other special tags.
-        if record.len() < 3 || record[0] != b'H' || record[1] != b' ' {
-            return None;
-        }
-    }
-
-    let out = run_git(git, cwd, env, &["ls-files", "--stage", "-z", "--full-name"])?;
-    if !out.status.success() {
-        return None;
-    }
-    let staged = split_z_records(&out.stdout)?;
-    if staged.len() != flags.len() {
-        return None;
-    }
-    for record in &staged {
+        let record = record.strip_prefix(b"H ")?;
         let tab = record.iter().position(|&b| b == b'\t')?;
         let meta = &record[..tab];
         let path = &record[tab + 1..];

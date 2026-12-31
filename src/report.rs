@@ -58,7 +58,7 @@ fn entry(dir: &Path, run: Run, now_ms: u64) -> Entry {
         lower(&outcome.status)
     } else if stopping {
         "stopping".into()
-    } else if run.started_ms.is_some() || run.slot.is_some() {
+    } else if run.started_ms.is_some() {
         "running".into()
     } else {
         "queued".into()
@@ -399,7 +399,6 @@ mod tests {
             created_ms: created,
             started_ms: started,
             requests,
-            slot: started.map(|_| 1),
         }
     }
 
