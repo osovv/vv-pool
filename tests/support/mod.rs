@@ -170,6 +170,15 @@ impl Proc {
 
 impl Drop for Proc {
     fn drop(&mut self) {
+        if thread::panicking()
+            && let Some(child) = self.child.as_mut()
+        {
+            eprintln!(
+                "fixture process {} before cleanup: {:?}",
+                self.pid,
+                child.try_wait()
+            );
+        }
         if self.status.is_none()
             && let Some(mut child) = self.child.take()
         {
@@ -672,12 +681,20 @@ pub fn wait_id_file(path: &Path, dur: Duration) -> String {
                 return trimmed.to_owned();
             }
         }
-        assert!(
-            start.elapsed() < dur,
-            "id file {} was not written within {:?}",
-            path.display(),
-            dur
-        );
+        if start.elapsed() >= dur {
+            let errors: Vec<_> = fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|file| file.file_name().to_string_lossy().starts_with("stderr-"))
+                .filter_map(|file| fs::read_to_string(file.path()).ok())
+                .filter(|text| text.starts_with("vv-pool:"))
+                .map(|text| text.chars().take(240).collect::<String>())
+                .collect();
+            panic!(
+                "id file {} was not written within {dur:?}; client diagnostics: {errors:?}",
+                path.display()
+            );
+        }
         thread::sleep(Duration::from_millis(15));
     }
 }

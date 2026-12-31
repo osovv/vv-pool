@@ -111,6 +111,10 @@ fn watch(root: &Path, dir: &Path) -> Arc<AtomicBool> {
             if !dir.join("result.json").exists()
                 && !matches!(lock(&root.join("coordinator.lock")), Ok(None))
                 && send(&root, &Message::Ping).is_err()
+                // A live supervisor can finish without a coordinator. Keep
+                // its client lease even when new admission is unavailable.
+                && matches!(lock(&dir.join("slot")), Ok(Some(_)))
+                && !dir.join("result.json").exists()
             {
                 stop.store(true, Ordering::Relaxed);
                 break;

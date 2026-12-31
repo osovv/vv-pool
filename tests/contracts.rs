@@ -161,7 +161,8 @@ fn xdg_settings_history_and_expendable_output_are_separate() {
         assert_eq!(
             out.stdout,
             b"hello\n",
-            "{}",
+            "status: {}; stderr: {}",
+            out.status,
             String::from_utf8_lossy(&out.stderr)
         );
         let id = fs::read_to_string(home.join("id")).unwrap();

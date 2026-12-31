@@ -26,6 +26,139 @@ fn reply(stream: UnixStream) -> String {
 }
 
 #[test]
+fn failed_coordinator_restart_does_not_detach_a_live_owner() {
+    let fx = Fixture::new();
+    let mut daemon = coordinator(&fx);
+    let script = fx.barrier_script("live.sh");
+    let mut client = fx.spawn_standalone(&script, &[], fx.work(), &[], &[]);
+    assert!(wait_until(SHORT, || fx.started_count() == 1));
+    fs::write(fx.home().join("config.toml"), "[pool]\nconcurrency=0\n").unwrap();
+    daemon.kill();
+    // Cross multiple watchdog intervals while proving new admission is down.
+    let rejected = fx.run(&["--", "true"], None, &[]);
+    assert!(rejected.stderr_text().contains("concurrency"));
+    assert!(
+        client
+            .wait_timeout(std::time::Duration::from_secs(1))
+            .is_none()
+    );
+    fx.release("default");
+    let result = client.wait_output(SHORT);
+    assert_eq!(result.code, Some(0), "{}", result.stderr_text());
+    assert_eq!(result.stdout, b"out-default\n");
+    assert_eq!(fx.started_count(), 1);
+}
+
+#[test]
+fn client_recovers_its_id_when_the_submit_reply_is_lost() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixListener,
+    };
+    let fx = Fixture::new();
+    let _daemon = coordinator(&fx);
+    let socket = fx.home().join("control.sock");
+    let real = fx.home().join("real.sock");
+    fs::rename(&socket, &real).unwrap();
+    let proxy = UnixListener::bind(&socket).unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let id_file = fx.io_path("client");
+    let script = fx.barrier_script("reply.sh");
+    let mut client = fx.spawn_standalone(
+        &script,
+        &["--id-file", id_file.to_str().unwrap()],
+        fx.work(),
+        &[],
+        &[],
+    );
+    let mut peer = None;
+    assert!(wait_until(SHORT, || {
+        peer = proxy.accept().ok();
+        peer.is_some()
+    }));
+    let (stream, _) = peer.unwrap();
+    stream.set_read_timeout(Some(SHORT)).unwrap();
+    let mut line = Vec::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_until(b'\n', &mut line).unwrap();
+    drop(proxy);
+    fs::remove_file(&socket).unwrap();
+    fs::rename(real, socket).unwrap();
+    let expected = reply(send_line(&fx, &line));
+    drop(reader); // Deliberately never forward the coordinator's response.
+    assert_eq!(wait_id_file(&id_file, SHORT), expected);
+    assert!(wait_until(SHORT, || fx.started_count() == 1));
+    fx.release("default");
+    let result = client.wait_output(SHORT);
+    assert_eq!(result.code, Some(0), "{}", result.stderr_text());
+    assert_eq!(result.stdout, b"out-default\n");
+    assert_eq!(fx.started_count(), 1);
+    assert_eq!(runs_list(&fx).len(), 1);
+}
+
+#[test]
+fn restart_during_admission_keeps_the_reserved_slot_before_exec() {
+    let fx = Fixture::with_concurrency(1);
+    let mut daemon = coordinator(&fx);
+    let repo = fx.init_repo("admission");
+    let script = fx.barrier_script("start.sh");
+    let mut blocker = fx.spawn_standalone(&script, &[], fx.work(), &[("VV_MARK", "block")], &[]);
+    assert!(wait_until(SHORT, || fx.started_count() == 1));
+    // Stop exactly at the supervisor's Git revalidation, not in the command.
+    fx.write_script(
+        "git",
+        r#"#!/bin/sh
+if [ -f "$VV_POOL_HOME/pause" ]; then
+    touch "$VV_POOL_HOME/checking"
+    n=0
+    while [ -f "$VV_POOL_HOME/pause" ]; do
+        n=$((n+1)); [ "$n" -lt 500 ] || exit 1
+        sleep .02
+    done
+fi
+exec /usr/bin/git "$@"
+"#,
+    );
+    let path = format!("{}/scripts:/usr/bin:/bin", fx.work().display());
+    let file = fx.io_path("run");
+    let mut client = fx.spawn_dedupe(
+        &script,
+        &["--id-file", file.to_str().unwrap()],
+        &repo,
+        &[("PATH", &path)],
+        &[],
+    );
+    let id = wait_id_file(&file, SHORT);
+    wait_run(&fx, &id, |row| row["status"] == "queued", SHORT);
+    fs::write(fx.home().join("pause"), "").unwrap();
+    fx.release("block");
+    assert!(blocker.wait_output(SHORT).success());
+    assert!(wait_until(SHORT, || fx.home().join("checking").exists()));
+    assert_eq!(fx.started_marks(), ["block"]);
+    daemon.kill();
+    let next_file = fx.io_path("next");
+    let mut next = fx.spawn_standalone(
+        &script,
+        &["--id-file", next_file.to_str().unwrap()],
+        fx.work(),
+        &[("VV_MARK", "next")],
+        &[],
+    );
+    let next_id = wait_id_file(&next_file, SHORT);
+    assert_eq!(reply(send_line(&fx, b"\"Ping\"\n")), "ok");
+    assert_eq!(find_run(&fx, &next_id).unwrap()["status"], "queued");
+    fs::remove_file(fx.home().join("pause")).unwrap();
+    assert!(wait_until(SHORT, || fx.started_count() >= 2));
+    assert_eq!(fx.started_marks(), ["block", "default"]);
+    fx.release("default");
+    assert!(client.wait_output(WAIT).success());
+    fx.release("next");
+    assert!(next.wait_output(WAIT).success());
+    assert_eq!(fx.started_marks(), ["block", "default", "next"]);
+    assert_eq!(fx.peak(), 1);
+}
+
+#[test]
 fn coordinator_restart_preserves_active_capacity_and_does_not_retry_lost_work() {
     let fx = Fixture::with_concurrency(1);
     let mut daemon = coordinator(&fx);

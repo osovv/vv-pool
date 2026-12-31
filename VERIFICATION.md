@@ -6,7 +6,7 @@ standard Unix utilities on Linux or macOS. From the repository root:
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo test --locked --no-fail-fast -- --test-threads=2
 cargo build --locked --release
 ```
 
@@ -23,6 +23,7 @@ Check both platform jobs before treating process handling as portable.
 | Does output outlive a reader? | `--test logs` | Compare binary stdout and stderr separately, including replay after exit |
 | Who owns cancellation? | `--test lifecycle` | Interrupt a caller and check the remaining clients and descendants |
 | Is recovery safe? | `--test recovery` | Kill a fixture process, then check admission and physical starts |
+| Are settings, state and logs isolated? | `--test contracts` | Compare XDG overrides and defaults; remove cached output and verify the exit code survives |
 
 Use the built CLI and real storage for interactions. Test algorithmic cases
 such as journal framing directly. Keep each fixture in a fresh private
