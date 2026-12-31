@@ -20,6 +20,7 @@ Check both platform jobs before treating process handling as portable.
 |---|---|---|
 | Does admission enforce the cap without losing work? | `--test scheduling` | External child markers, peak overlap and start order |
 | Can these callers share? | `--test identity` | Real commits, worktrees, clones and mutations; compare process counts and each exit |
+| Can a later caller skip execution? | `--test cache` | Compare physical starts, replayed bytes and IDs across expiry, forced runs, failures and live joins |
 | Does output outlive a reader? | `--test logs` | Compare binary stdout and stderr separately, including replay after exit |
 | Who owns cancellation? | `--test lifecycle` | Interrupt a caller and check the remaining clients and descendants |
 | Is recovery safe? | `--test recovery` | Kill a fixture process, then check admission and physical starts |

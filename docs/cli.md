@@ -21,8 +21,8 @@ services. Descendants must stay in the command's process group.
 Without `--dedupe`, every invocation gets its own run. Use this for builds
 that must produce files in each checkout. With `--dedupe`, matching requests
 can join a queued or running check. Late subscribers receive earlier output
-and then live output, including failures. **Finished results are never
-automatically reused.**
+and then live output, including failures. `--dedupe` alone never reuses a
+finished result.
 
 Opt in only if the checkout will remain available and stable, the command
 has no required per-caller effects, and the project can vouch for equivalent
@@ -53,6 +53,50 @@ changed subscriber checkout fails that subscriber. Validation compares
 endpoints, **not an immutable snapshot**. A change followed by a revert can
 go undetected. Supply immutable inputs externally if you require that guarantee.
 
+## Reuse a completed check
+
+```sh
+vv-pool --dedupe --cache 30m -- bun scripts/test-fast.ts
+```
+
+`--cache` requires `--dedupe` and a positive integer followed by `s`, `m`,
+`h` or `d`. Use it only when the project can vouch for the inputs throughout
+that interval. For example, an ignored `.env` file and an external database
+can change without changing the Git key. Include a relevant version in
+`--key` or leave caching off.
+
+The coordinator prefers matching queued or running work. Otherwise, a hit
+replays the original stdout, stderr and success code without taking a slot.
+The original run ID and completion time stay the same. The shorter of the
+original and requesting TTLs applies, measured from completion. Reading
+the result never renews it. Retention and eviction can shorten its lifetime.
+Missing or malformed journals are misses; journal framing checks assume
+trusted local storage, not tamper-proof content.
+
+Only the newest attempt for the same key is eligible. The request that
+creates it sets its cache policy; joining it doesn't extend or enable
+caching. A newer failed, cancelled, stale or live-only check supersedes
+the previous success, even if an older check finishes later.
+
+### Override a project script
+
+| Prefix the project command | Direct flag | Effect |
+|---|---|---|
+| `VV_POOL_FORCE=1` | `--force` | Queue a new attempt, even if another is running |
+| `VV_POOL_NO_CACHE=1` | `--no-cache` | Skip completed results but still join live work |
+| `VV_POOL_VERBOSE=1` | `--verbose` | Print `new`, `joined` or `cache-hit` and the run ID to stderr |
+
+```sh
+VV_POOL_FORCE=1 VV_POOL_VERBOSE=1 bun run test:fast
+```
+
+Force takes precedence. Neither bypass skips the concurrency limit. A new
+successful attempt refreshes the cache if the script specifies `--cache`.
+These three variables are consumed by the wrapper, not passed to the child
+or included in its identity. Diagnostics aren't recorded in the journal.
+When upgrading, let the old coordinator go idle and exit first: it cannot
+honor the new request options.
+
 ## Inspect work from another shell
 
 ```sh
@@ -73,8 +117,10 @@ as `| tail -10` does not truncate the saved journal.
 
 `status`, `runs`, `inspect` and `stats` accept `--json` (`version: 1`).
 Lists have a `runs` array. Times use milliseconds, timestamps since Unix
-epoch. `requests` counts subscriptions, `joined` counts additional requests,
-and `avoided_runs` counts additional valid deliveries. `avoided_ms` estimates
+epoch. `requests` counts subscriptions and `joined` counts additional
+requests, including cache reads. `cache_hits` counts successful cached
+deliveries. `avoided_runs` counts each hit plus live deliveries beyond
+the first, without counting a hit twice. `avoided_ms` estimates
 avoided run time, not measured CPU time. Reports show the executable name
 rather than potentially sensitive arguments.
 

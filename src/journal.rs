@@ -9,7 +9,7 @@ use crate::model::{self, Outcome};
 use crate::store::journal_path;
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,6 +160,32 @@ where
         pending.drain(..pos);
     }
     Ok(pos)
+}
+
+/// Check framing before exposing any cached bytes. A damaged journal is a
+/// miss, not a partial replay followed by a second copy of the output.
+pub fn validated(dir: &Path, expected: u64) -> Result<File> {
+    let path = journal_path(dir);
+    anyhow::ensure!(fs::symlink_metadata(&path)?.is_file(), "not a journal");
+    let mut file = File::open(path)?;
+    file.lock_shared()?;
+    anyhow::ensure!(file.metadata()?.len() == expected, "journal size changed");
+    let mut buf = vec![0; CHUNK];
+    let mut pending = Vec::new();
+    let mut consumed = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&buf[..n]);
+        consumed += parse_records(&mut pending, |_, _| Ok(()))? as u64;
+    }
+    anyhow::ensure!(
+        pending.is_empty() && consumed == expected,
+        "invalid journal"
+    );
+    Ok(file)
 }
 
 /// Emit the last `n` lines of the snapshot `[0, snapshot_end)` using two

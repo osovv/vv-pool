@@ -1,4 +1,4 @@
-use crate::model::{Outcome, Run, now};
+use crate::model::{Outcome, Receipt, Run, now};
 use crate::store::read;
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +17,7 @@ struct Entry {
     outcome: Option<Outcome>,
     status: String,
     accepted: u64,
+    cache_hits: u64,
     quarantined: bool,
     stopping: bool,
     journal_bytes: u64,
@@ -33,9 +34,9 @@ fn lower(status: &str) -> String {
     }
 }
 
-fn accepted_count(dir: &Path) -> u64 {
+fn deliveries(dir: &Path) -> (u64, u64) {
     let Ok(items) = fs::read_dir(dir.join("accepted")) else {
-        return 0;
+        return (0, 0);
     };
     items
         .flatten()
@@ -43,12 +44,29 @@ fn accepted_count(dir: &Path) -> u64 {
             !item.file_name().to_string_lossy().starts_with('.')
                 && item.file_type().is_ok_and(|kind| kind.is_file())
         })
-        .count() as u64
+        .fold((0, 0), |(all, hits), item| {
+            (
+                all + 1,
+                hits + u64::from(item.path().extension().is_some_and(|s| s == "cache")),
+            )
+        })
 }
 
-fn entry(dir: &Path, run: Run, now_ms: u64) -> Entry {
+fn entry(dir: &Path, mut run: Run, now_ms: u64) -> Entry {
     let outcome = read::<Outcome>(&dir.join("result.json")).ok();
-    let accepted = accepted_count(dir);
+    let (accepted, cache_hits) = deliveries(dir);
+    // Pins precede the atomic receipt. Count only committed assignments, so
+    // a retried submit cannot double-count or credit a different attempt.
+    if let Ok(pins) = fs::read_dir(dir.join("readers")) {
+        let requests = dir.join("../../requests");
+        run.requests = pins
+            .flatten()
+            .filter(|pin| {
+                let path = requests.join(pin.file_name()).with_extension("json");
+                read::<Receipt>(&path).is_ok_and(|receipt| receipt.id() == run.id)
+            })
+            .count() as u64;
+    }
     let stopping = dir.join("cancel").exists();
     let quarantined = dir.join("quarantine").exists();
     // A quarantined slot stays active until proven safe, even with a provisional result.
@@ -83,6 +101,7 @@ fn entry(dir: &Path, run: Run, now_ms: u64) -> Entry {
         outcome,
         status,
         accepted,
+        cache_hits,
         quarantined,
         stopping,
         journal_bytes,
@@ -127,6 +146,7 @@ fn row(entry: &Entry) -> Value {
         "command": entry.run.command,
         "shareable": entry.run.key.is_some(),
         "accepted": entry.accepted,
+        "cache_hits":entry.cache_hits,
         "created_ms": entry.run.created_ms,
         "started_ms": entry.run.started_ms,
         "ended_ms": outcome.map(|o| o.ended_ms),
@@ -235,6 +255,7 @@ fn show_inspect(root: &Path, id: Option<&str>, json_output: bool) -> anyhow::Res
         "requests",
         "shareable",
         "accepted",
+        "cache_hits",
         "wait_ms",
         "duration_ms",
         "journal_bytes",
@@ -290,11 +311,13 @@ fn stats(entries: &[Entry]) -> Value {
     let (mut queued, mut running, mut stopping, mut quarantined) = (0u64, 0u64, 0u64, 0u64);
     let (mut completed, mut cancelled, mut stale) = (0u64, 0u64, 0u64);
     let (mut requests, mut accepted) = (0u64, 0u64);
+    let mut cache_hits = 0;
     let (mut avoided_runs, mut avoided_ms) = (0u64, 0u64);
     let (mut total_wait, mut total_duration, mut duration_count) = (0u64, 0u64, 0u64);
     for e in entries {
         requests = requests.saturating_add(e.run.requests);
         accepted = accepted.saturating_add(e.accepted);
+        cache_hits += e.cache_hits;
         total_wait = total_wait.saturating_add(e.wait_ms);
         if e.run.started_ms.is_some() {
             total_duration = total_duration.saturating_add(e.duration_ms);
@@ -310,7 +333,7 @@ fn stats(entries: &[Entry]) -> Value {
                 let status = lower(&outcome.status);
                 cancelled += u64::from(status.contains("cancel"));
                 stale += u64::from(status.contains("stale"));
-                let extra = e.accepted.saturating_sub(1);
+                let extra = e.accepted.saturating_sub(e.cache_hits + 1) + e.cache_hits;
                 avoided_runs = avoided_runs.saturating_add(extra);
                 avoided_ms = avoided_ms.saturating_add(e.duration_ms.saturating_mul(extra));
             }
@@ -338,6 +361,7 @@ fn stats(entries: &[Entry]) -> Value {
         "requests": requests,
         "accepted": accepted,
         "joined": requests.saturating_sub(runs),
+        "cache_hits":cache_hits,
         "peak_concurrency": peak_concurrency(entries),
         "total_wait_ms": total_wait,
         "average_wait_ms": average_wait,
@@ -355,7 +379,7 @@ fn show_stats(entries: &[Entry], json_output: bool) -> anyhow::Result<()> {
     let value = stats(entries);
     let n = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
     let human = format!(
-        "runs: {}\nactive: {} (queued {}, running {}, stopping {}, quarantined {})\ncompleted: {}\nrequests: {}\njoined: {}\npeak_concurrency: {}\ntotal_wait_ms: {}\naverage_wait_ms: {}\ntotal_duration_ms: {}\naverage_duration_ms: {}\navoided_runs: {}\navoided_ms: {}\ncancelled: {}\nstale: {}\n",
+        "runs: {}\nactive: {} (queued {}, running {}, stopping {}, quarantined {})\ncompleted: {}\nrequests: {}\njoined: {}\ncache_hits: {}\npeak_concurrency: {}\ntotal_wait_ms: {}\naverage_wait_ms: {}\ntotal_duration_ms: {}\naverage_duration_ms: {}\navoided_runs: {}\navoided_ms: {}\ncancelled: {}\nstale: {}\n",
         n("runs"),
         n("active"),
         n("queued"),
@@ -365,6 +389,7 @@ fn show_stats(entries: &[Entry], json_output: bool) -> anyhow::Result<()> {
         n("completed"),
         n("requests"),
         n("joined"),
+        n("cache_hits"),
         n("peak_concurrency"),
         n("total_wait_ms"),
         n("average_wait_ms"),

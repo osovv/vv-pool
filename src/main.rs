@@ -1,3 +1,4 @@
+mod cache;
 mod coordinator;
 mod identity;
 mod journal;
@@ -10,7 +11,7 @@ mod supervisor;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use coordinator::{Message, send};
-use model::{Outcome, Spec};
+use model::{Outcome, Receipt, Spec};
 use signal_hook::{consts::signal::*, low_level};
 use std::{
     env,
@@ -37,6 +38,18 @@ struct Cli {
     /// Share a live check with equivalent clean Git checkouts.
     #[arg(long)]
     dedupe: bool,
+    /// Reuse a completed successful check for up to TTL (e.g. 30m).
+    #[arg(long, requires="dedupe", value_name="TTL", value_parser=cache::ttl)]
+    cache: Option<u64>,
+    /// Skip completed results but still join live work [VV_POOL_NO_CACHE=1].
+    #[arg(long)]
+    no_cache: bool,
+    /// Queue a new run even if a matching check is live [VV_POOL_FORCE=1].
+    #[arg(long)]
+    force: bool,
+    /// Print the admission decision and run ID to stderr [VV_POOL_VERBOSE=1].
+    #[arg(long)]
+    verbose: bool,
     /// Additional identity salt (does not replace Git validation).
     #[arg(long, requires = "dedupe")]
     key: Option<String>,
@@ -185,15 +198,39 @@ fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
         env::var_os("VV_POOL_ACTIVE").is_none(),
         "nested execution: wrap leaf commands only"
     );
+    let enabled = |name: &str| env::var_os(name).is_some_and(|v| v == "1");
+    let force = cli.force || enabled("VV_POOL_FORCE");
+    let bypass = force || cli.no_cache || enabled("VV_POOL_NO_CACHE");
+    let verbose = cli.verbose || enabled("VV_POOL_VERBOSE");
     let spec = Spec {
         mask,
         argv: cli.argv,
         cwd: env::current_dir()?,
-        env: env::vars_os().collect(),
+        env: env::vars_os()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.to_str(),
+                    Some("VV_POOL_FORCE" | "VV_POOL_NO_CACHE" | "VV_POOL_VERBOSE")
+                )
+            })
+            .collect(),
         salt: cli.key,
     };
     let key = if cli.dedupe {
         identity::key(&spec)
+    } else {
+        None
+    };
+    let mut policy = cache::Policy {
+        ttl_ms: cli.cache,
+        force,
+        candidate: None,
+    };
+    let pin = if !bypass
+        && let Some(key) = key.as_deref()
+        && cli.cache.is_some()
+    {
+        policy.prepare(root, key)
     } else {
         None
     };
@@ -204,8 +241,9 @@ fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
         request: request.clone(),
         spec,
         key,
+        policy: Some(policy),
     };
-    let run_id = match send(root, &msg) {
+    let receipt = match send(root, &msg) {
         Ok(id) => id,
         Err(e) => {
             let mapping = owner_path.with_extension("json");
@@ -215,7 +253,17 @@ fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
             read(&mapping)?
         }
     };
-    let dir = run_dir(root, &run_id)?;
+    drop(pin);
+    let run_id = receipt.id();
+    let dir = run_dir(root, run_id)?;
+    if verbose {
+        let decision = match receipt {
+            Receipt::Plain(_) => "new",
+            Receipt::Joined { .. } => "joined",
+            Receipt::Cached { .. } => "cache-hit",
+        };
+        eprintln!("vv-pool: {decision} {run_id}");
+    }
     if let Some(path) = cli.id_file {
         fs::write(path, format!("{run_id}\n"))?;
     }
@@ -235,7 +283,11 @@ fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
                 "stale: requesting checkout changed"
             );
         }
-        File::create(dir.join("accepted").join(request))?;
+        let mut marker = dir.join("accepted").join(request);
+        if matches!(receipt, Receipt::Cached { .. }) {
+            marker.set_extension("cache");
+        }
+        File::create(marker)?;
     }
     Ok(exit(result))
 }

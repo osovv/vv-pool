@@ -47,7 +47,25 @@ pub struct Run {
     pub key: Option<String>,
     pub created_ms: u64,
     pub started_ms: Option<u64>,
+    // Legacy summaries stored a counter. New summaries use durable receipts.
+    #[serde(default)]
     pub requests: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Receipt {
+    Plain(String),
+    Joined { joined: String },
+    Cached { cached: String },
+}
+
+impl Receipt {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Plain(id) | Self::Joined { joined: id } | Self::Cached { cached: id } => id,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

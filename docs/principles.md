@@ -32,12 +32,13 @@ durable intent before reusing capacity. When ownership is uncertain,
 explain the lost capacity instead of blindly resubmitting work or signaling
 a recycled process ID.
 
-## Retain evidence, not authority to reuse it
+## Separate log retention from permission to reuse a result
 
 Readers must be able to fall behind without slowing down the command.
 Keep output local, separate incomplete records from successful ones and
-respect retention limits. Historical output helps diagnose a failure;
-it never authorizes skipping a later check. Count avoided work from
+respect retention limits. A retained log alone never authorizes skipping
+a later check. Both the producer and consumer must opt into caching.
+The most recent attempt wins, not the most recent success. Count avoided work from
 delivered outcomes, not from everyone who briefly subscribed.
 
 ## Keep participation local and explicit

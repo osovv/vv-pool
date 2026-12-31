@@ -1,4 +1,10 @@
-use crate::{journal, model::*, runner, store::*};
+use crate::{
+    cache::{Latest, Policy},
+    journal,
+    model::*,
+    runner,
+    store::*,
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,10 +19,13 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 pub enum Message {
+    // Older coordinators must reject, not silently ignore, a forced request.
+    #[serde(rename = "SubmitV2", alias = "Submit")]
     Submit {
         request: String,
         spec: Spec,
         key: Option<String>,
+        policy: Option<Policy>,
     },
     Cancel(String),
     Ping,
@@ -135,9 +144,9 @@ impl Queue {
         })
     }
 
-    fn handle(&mut self, msg: Message) -> Result<String> {
+    fn handle(&mut self, msg: Message) -> Result<Receipt> {
         match msg {
-            Message::Ping => Ok("ok".into()),
+            Message::Ping => Ok(Receipt::Plain("ok".into())),
             Message::Cancel(id) => {
                 let job = self
                     .jobs
@@ -154,9 +163,14 @@ impl Queue {
                     "run has finished"
                 );
                 File::create(job.dir.join("cancel"))?;
-                Ok(id)
+                Ok(Receipt::Plain(id))
             }
-            Message::Submit { request, spec, key } => {
+            Message::Submit {
+                request,
+                spec,
+                key,
+                policy,
+            } => {
                 ensure!(
                     valid_id(&request) && owner_alive(&self.root, &request),
                     "request is no longer live"
@@ -166,33 +180,64 @@ impl Queue {
                     return read(&mapping);
                 }
                 ensure!(!spec.argv.is_empty(), "missing command");
-                // The client probes immediately before submission; never run
-                // Git or hash an executable in the single admission loop.
-                let job = if let Some(job) = self
-                    .jobs
-                    .iter_mut()
-                    .find(|j| key.is_some() && j.run.key == key && j.open())
-                {
-                    job
-                } else {
-                    self.jobs.push_back(Job::new(&self.root, &spec, key)?);
-                    self.jobs.back_mut().unwrap()
-                };
+                let legacy = policy.is_none();
+                let policy = policy.unwrap_or_default();
+                let mut receipt = self.assign(&spec, key, &policy)?;
+                if legacy {
+                    receipt = Receipt::Plain(receipt.id().to_owned());
+                }
+                let dir = self.root.join("runs").join(receipt.id());
                 // Pin before acknowledging, even if a very short command
                 // finishes before this client gets to open the journal.
-                fs::hard_link(
+                match fs::hard_link(
                     self.root.join("requests").join(&request),
-                    job.dir.join("readers").join(&request),
-                )?;
-                job.run.requests += 1;
-                job.persist()?;
-                save(&mapping, &job.run.id)?;
-                if job.run.started_ms.is_none() {
+                    dir.join("readers").join(&request),
+                ) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+                save(&mapping, &receipt)?;
+                if let Some(job) = self
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.run.id == receipt.id() && j.run.started_ms.is_none())
+                {
                     job.waiting.push_back((request, spec))
                 }
-                Ok(job.run.id.clone())
+                Ok(receipt)
             }
         }
+    }
+
+    fn assign(&mut self, spec: &Spec, key: Option<String>, policy: &Policy) -> Result<Receipt> {
+        if let Some(key) = key.as_deref() {
+            ensure!(
+                key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid execution key"
+            );
+            if !policy.force
+                && let Some(latest) = Latest::load(&self.root, key)
+            {
+                if self
+                    .jobs
+                    .iter()
+                    .any(|j| j.run.id == latest.id && j.run.key.as_deref() == Some(key) && j.open())
+                {
+                    return Ok(Receipt::Joined { joined: latest.id });
+                }
+                if latest.matches(&self.root, key, policy, self.limits.retention) {
+                    return Ok(Receipt::Cached { cached: latest.id });
+                }
+            }
+        }
+        let job = Job::new(&self.root, spec, key)?;
+        // A crash between these writes can waste a hit, never resurrect one.
+        Latest::replace(&self.root, &job.run, policy.ttl_ms)?;
+        job.persist()?;
+        let id = job.run.id.clone();
+        self.jobs.push_back(job);
+        Ok(Receipt::Plain(id))
     }
 
     fn tick(&mut self) -> Result<bool> {
@@ -252,7 +297,7 @@ fn exchange(queue: &mut Queue, mut stream: UnixStream) -> Result<()> {
     if !buf.ends_with(b"\n") {
         return Ok(());
     }
-    let response: std::result::Result<String, String> = serde_json::from_slice(&buf)
+    let response: std::result::Result<Receipt, String> = serde_json::from_slice(&buf)
         .map_err(|_| "invalid request".to_owned())
         .and_then(|msg| queue.handle(msg).map_err(|e| e.to_string()));
     serde_json::to_writer(&mut stream, &response)?;
@@ -348,7 +393,7 @@ fn connect(root: &Path) -> Result<UnixStream> {
     }
 }
 
-pub fn send(root: &Path, msg: &Message) -> Result<String> {
+pub fn send(root: &Path, msg: &Message) -> Result<Receipt> {
     let mut data = serde_json::to_vec(msg)?;
     data.push(b'\n');
     let mut stream = connect(root)?;
@@ -357,7 +402,7 @@ pub fn send(root: &Path, msg: &Message) -> Result<String> {
     stream
         .write_all(&data)
         .map_err(|e| anyhow::anyhow!("could not send coordinator request: {e}"))?;
-    let reply: std::result::Result<String, String> =
+    let reply: std::result::Result<Receipt, String> =
         serde_json::from_reader(BufReader::new(stream))?;
     reply.map_err(anyhow::Error::msg)
 }

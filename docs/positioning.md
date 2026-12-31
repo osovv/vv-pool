@@ -17,8 +17,10 @@ The machine owner chooses how much work can run at once.
   or worker threads inside a build.
 - **One live check for equivalent requests.** When two clean checkouts
   request the same shareable check, both can read its output from the
-  beginning and receive its result. A subsequent request after completion
-  starts a fresh check.
+  beginning and receive its result.
+- **Optional reuse after completion.** A reviewer arriving a minute later
+  can reuse a recent success if the project explicitly allows it. A caller
+  can force a fresh run without editing the project.
 - **A record of what ran.** If the terminal kept only the last ten lines,
   the caller can retrieve the earlier output without repeating the work.
 
