@@ -13,6 +13,8 @@ cargo install --locked --git https://github.com/osovv/vv-pool
 ```
 
 The coordinator starts automatically. Try `vv-pool -- cargo build`.
+Use `vv-pool -h` for a summary, `vv-pool --help` for examples and
+settings, or `vv-pool help logs` for a specific command.
 
 ## Wrap a project command
 

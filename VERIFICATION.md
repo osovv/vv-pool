@@ -18,6 +18,7 @@ Check both platform jobs before treating process handling as portable.
 
 | Question | Check | Independent observation |
 |---|---|---|
+| Can a newcomer discover the CLI offline? | `--test help` | Compare short and full help, both lookup routes, side effects and child argument forwarding |
 | Does admission enforce the cap without losing work? | `--test scheduling` | External child markers, peak overlap and start order |
 | Can these callers share? | `--test identity` | Real commits, worktrees, clones and mutations; compare process counts and each exit |
 | Can a later caller skip execution? | `--test cache` | Compare physical starts, replayed bytes and IDs across expiry, forced runs, failures and live joins |

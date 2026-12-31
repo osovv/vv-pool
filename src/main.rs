@@ -1,5 +1,6 @@
 mod cache;
 mod coordinator;
+mod help;
 mod identity;
 mod journal;
 mod model;
@@ -9,7 +10,7 @@ mod store;
 mod supervisor;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use coordinator::{Message, send};
 use model::{Outcome, Receipt, Spec};
 use signal_hook::{consts::signal::*, low_level};
@@ -30,32 +31,51 @@ use store::*;
 #[derive(Parser)]
 #[command(
     version,
-    about,
+    about = "Limit concurrent local commands, share matching checks and keep their output.",
+    override_usage = "vv-pool [OPTIONS] -- COMMAND [ARG]...\n       vv-pool <SUBCOMMAND> [OPTIONS]",
+    disable_help_subcommand = true,
+    after_help = "Use --help for examples, settings and exit codes, or help NAME for a command.",
+    after_long_help = help::ROOT,
     arg_required_else_help = true,
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Share a live check with equivalent clean Git checkouts.
+    /// Share a live check across clean Git checkouts.
+    ///
+    /// Join an equivalent queued or running check in a clean Git checkout.
     #[arg(long)]
     dedupe: bool,
-    /// Reuse a completed successful check for up to TTL (e.g. 30m).
+    /// Reuse a success, e.g. 30m (requires --dedupe).
+    ///
+    /// Use a positive integer followed by s, m, h or d.
     #[arg(long, requires="dedupe", value_name="TTL", value_parser=cache::ttl)]
     cache: Option<u64>,
-    /// Skip completed results but still join live work [VV_POOL_NO_CACHE=1].
+    /// Skip cache reads but still join live work.
+    ///
+    /// Environment equivalent: VV_POOL_NO_CACHE=1.
     #[arg(long)]
     no_cache: bool,
-    /// Queue a new run even if a matching check is live [VV_POOL_FORCE=1].
+    /// Ignore live and cached results; queue a new run.
+    ///
+    /// Environment equivalent: VV_POOL_FORCE=1.
     #[arg(long)]
     force: bool,
-    /// Print the admission decision and run ID to stderr [VV_POOL_VERBOSE=1].
+    /// Print the decision and run ID to stderr.
+    ///
+    /// Shows new, joined or cache-hit. Environment equivalent: VV_POOL_VERBOSE=1.
     #[arg(long)]
     verbose: bool,
-    /// Additional identity salt (does not replace Git validation).
-    #[arg(long, requires = "dedupe")]
+    /// Add a key component (requires --dedupe).
+    ///
+    /// Use a version for an extra input. A salt cannot force a match.
+    #[arg(long, requires = "dedupe", value_name = "SALT")]
     key: Option<String>,
-    /// Write the assigned run ID to this file.
-    #[arg(long)]
+    /// Write the run ID on admission.
+    ///
+    /// Use a file outside the checkout so it does not change Git status.
+    #[arg(long, value_name = "PATH")]
     id_file: Option<PathBuf>,
+    /// Program and arguments, passed without a shell.
     #[arg(last = true, value_name = "COMMAND")]
     argv: Vec<OsString>,
     #[command(subcommand)]
@@ -65,42 +85,89 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Show active and queued runs.
+    #[command(after_long_help=help::STATUS)]
     Status {
+        /// Write a version 1 JSON object with a runs array to stdout.
         #[arg(long)]
         json: bool,
     },
     /// List run history.
+    #[command(after_long_help=help::RUNS)]
     Runs {
+        /// Write a version 1 JSON object with a runs array to stdout.
         #[arg(long)]
         json: bool,
     },
     /// Show aggregate execution and sharing statistics.
+    #[command(after_long_help=help::STATS)]
     Stats {
+        /// Write a version 1 JSON object with totals and timings to stdout.
         #[arg(long)]
         json: bool,
     },
     /// Inspect a run by ID.
+    #[command(after_long_help=help::INSPECT)]
     Inspect {
+        /// Full 16-digit hexadecimal run ID from status, runs or --id-file.
         id: String,
+        /// Write a version 1 JSON object for this run to stdout.
         #[arg(long)]
         json: bool,
     },
     /// Replay recorded output on the original streams.
+    #[command(after_long_help=help::LOGS)]
     Logs {
+        /// Full 16-digit hexadecimal run ID from status, runs or --id-file.
         id: String,
+        /// Keep reading new output until the run finishes.
         #[arg(long, short)]
         follow: bool,
-        #[arg(long, short = 'n')]
+        /// Start with the last N lines. Use 0 with --follow for new output only.
+        #[arg(long, short = 'n', value_name = "N")]
         tail: Option<usize>,
+        /// Only replay the command's stdout, to stdout.
         #[arg(long, conflicts_with = "stderr")]
         stdout: bool,
+        /// Only replay the command's stderr, to stderr.
         #[arg(long)]
         stderr: bool,
     },
     /// Wait for a run and return its exit code.
-    Wait { id: String },
+    #[command(after_long_help=help::WAIT)]
+    Wait {
+        /// Full 16-digit hexadecimal run ID from status, runs or --id-file.
+        id: String,
+    },
     /// Stop a queued or running command for all subscribers.
-    Cancel { id: String },
+    #[command(after_long_help=help::CANCEL)]
+    Cancel {
+        /// Full 16-digit hexadecimal run ID from status, runs or --id-file.
+        id: String,
+    },
+    /// Show full help for vv-pool or a named command.
+    #[command(after_long_help=help::HELP)]
+    Help {
+        /// Subcommand name, for example logs. Omit for the overview.
+        command: Option<String>,
+    },
+}
+
+fn show_help(name: Option<&str>) -> Result<i32> {
+    let mut cli = Cli::command();
+    cli.build();
+    match name {
+        None => cli.print_long_help()?,
+        Some(name) => match cli.find_subcommand_mut(name) {
+            Some(cmd) => cmd.print_long_help()?,
+            None => cli
+                .error(
+                    clap::error::ErrorKind::InvalidSubcommand,
+                    format!("unknown command '{name}'; see vv-pool --help"),
+                )
+                .exit(),
+        },
+    }
+    Ok(0)
 }
 
 fn run_dir(root: &Path, id: &str) -> Result<PathBuf> {
@@ -144,13 +211,15 @@ fn exit(outcome: Outcome) -> i32 {
     outcome.code
 }
 
-fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
+fn client(cli: Cli, mask: u32) -> Result<i32> {
     if let Some(action) = cli.action {
         match action {
-            Action::Status { json } => report::show(root, "status", None, json)?,
-            Action::Runs { json } => report::show(root, "runs", None, json)?,
-            Action::Stats { json } => report::show(root, "stats", None, json)?,
+            Action::Help { command } => return show_help(command.as_deref()),
+            Action::Status { json } => report::show(&home()?, "status", None, json)?,
+            Action::Runs { json } => report::show(&home()?, "runs", None, json)?,
+            Action::Stats { json } => report::show(&home()?, "stats", None, json)?,
             Action::Inspect { id, json } => {
+                let root = &home()?;
                 run_dir(root, &id)?;
                 report::show(root, "inspect", Some(&id), json)?;
             }
@@ -161,6 +230,7 @@ fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
                 stdout,
                 stderr,
             } => {
+                let root = &home()?;
                 let dir = run_dir(root, &id)?;
                 let lost = if follow {
                     watch(root, &dir)
@@ -177,6 +247,7 @@ fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
                 ensure!(!lost.load(Ordering::Relaxed), "coordinator unavailable");
             }
             Action::Wait { id } => {
+                let root = &home()?;
                 let dir = run_dir(root, &id)?;
                 let lost = watch(root, &dir);
                 loop {
@@ -188,11 +259,12 @@ fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
                 }
             }
             Action::Cancel { id } => {
-                send(root, &Message::Cancel(id))?;
+                send(&home()?, &Message::Cancel(id))?;
             }
         }
         return Ok(0);
     }
+    let root = &home()?;
     ensure!(!cli.argv.is_empty(), "expected -- COMMAND [ARGS]...");
     ensure!(
         env::var_os("VV_POOL_ACTIVE").is_none(),
@@ -317,7 +389,7 @@ fn run() -> Result<i32> {
             low_level::register(sig, move || low_level::exit(128 + sig))?;
         }
     }
-    client(&home()?, cli, mask)
+    client(cli, mask)
 }
 
 fn main() {
