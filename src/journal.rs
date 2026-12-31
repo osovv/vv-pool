@@ -167,8 +167,12 @@ where
 pub fn validated(dir: &Path, expected: u64) -> Result<File> {
     let path = journal_path(dir);
     anyhow::ensure!(fs::symlink_metadata(&path)?.is_file(), "not a journal");
-    let mut file = File::open(path)?;
+    validate_open(&path, File::open(&path)?, expected)
+}
+
+fn validate_open(path: &Path, mut file: File, expected: u64) -> Result<File> {
     file.lock_shared()?;
+    anyhow::ensure!(still_linked(&file, path)?, "journal evicted before lock");
     anyhow::ensure!(file.metadata()?.len() == expected, "journal size changed");
     let mut buf = vec![0; CHUNK];
     let mut pending = Vec::new();
@@ -496,13 +500,7 @@ fn try_remove_journal(dir: &Path) -> Result<bool> {
         Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
         Err(err) => return Err(err.into()),
     }
-    let file_meta = file.metadata()?;
-    let path_meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
-    };
-    if file_meta.dev() != path_meta.dev() || file_meta.ino() != path_meta.ino() {
+    if !still_linked(&file, path)? {
         return Ok(false);
     }
     match fs::remove_file(path) {
@@ -512,10 +510,31 @@ fn try_remove_journal(dir: &Path) -> Result<bool> {
     }
 }
 
+fn still_linked(file: &File, path: &Path) -> Result<bool> {
+    let file_meta = file.metadata()?;
+    let path_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(file_meta.dev() == path_meta.dev() && file_meta.ino() == path_meta.ino())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store;
+
+    #[test]
+    fn eviction_between_open_and_lock_invalidates_the_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = make_run(tmp.path(), "cached", Some(model::now()), b"abc");
+        let path = journal_path(&dir);
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert!(try_remove_journal(&dir).unwrap());
+        assert!(validate_open(&path, file, len).is_err());
+    }
 
     fn parse_all(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
         let mut pending = bytes.to_vec();

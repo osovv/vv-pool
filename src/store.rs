@@ -192,19 +192,26 @@ pub struct Limits {
     pub per_run: u64,
 }
 
-pub fn limits() -> Result<Limits> {
-    fn amount(text: &str, units: &[(&str, u64)]) -> Result<u64> {
-        for &(suffix, mult) in units {
-            if let Some(n) = text.strip_suffix(suffix) {
-                return n
-                    .parse::<u64>()?
-                    .checked_mul(mult)
-                    .filter(|v| *v > 0)
-                    .context("invalid limit");
-            }
+pub fn amount(text: &str, units: &[(&str, u64)]) -> Result<u64> {
+    for &(suffix, mult) in units {
+        if let Some(n) = text.strip_suffix(suffix) {
+            return n
+                .parse::<u64>()?
+                .checked_mul(mult)
+                .filter(|v| *v > 0)
+                .context("invalid limit");
         }
-        anyhow::bail!("invalid unit in {text}")
     }
+    anyhow::bail!("invalid unit in {text}")
+}
+pub const TIME_UNITS: [(&str, u64); 4] = [
+    ("s", 1000),
+    ("m", 60_000),
+    ("h", 3_600_000),
+    ("d", 86_400_000),
+];
+
+pub fn limits() -> Result<Limits> {
     let path = location("XDG_CONFIG_HOME", ".config")?.join("config.toml");
     let cfg: Config = match fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text)?,
@@ -226,7 +233,7 @@ pub fn limits() -> Result<Limits> {
         concurrency,
         retention: amount(
             cfg.logs.retention.as_deref().unwrap_or("7d"),
-            &[("d", 86_400_000), ("h", 3_600_000), ("m", 60_000)],
+            &TIME_UNITS[1..],
         )?,
         total: amount(cfg.logs.max_size.as_deref().unwrap_or("2GiB"), &sizes)?,
         per_run: amount(cfg.logs.max_run_size.as_deref().unwrap_or("1GiB"), &sizes)?,

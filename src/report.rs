@@ -312,10 +312,12 @@ fn stats(entries: &[Entry]) -> Value {
     let (mut completed, mut cancelled, mut stale) = (0u64, 0u64, 0u64);
     let (mut requests, mut accepted) = (0u64, 0u64);
     let mut cache_hits = 0;
+    let mut joined = 0u64;
     let (mut avoided_runs, mut avoided_ms) = (0u64, 0u64);
     let (mut total_wait, mut total_duration, mut duration_count) = (0u64, 0u64, 0u64);
     for e in entries {
         requests = requests.saturating_add(e.run.requests);
+        joined = joined.saturating_add(e.run.requests.saturating_sub(1));
         accepted = accepted.saturating_add(e.accepted);
         cache_hits += e.cache_hits;
         total_wait = total_wait.saturating_add(e.wait_ms);
@@ -360,7 +362,7 @@ fn stats(entries: &[Entry]) -> Value {
         "completed": completed,
         "requests": requests,
         "accepted": accepted,
-        "joined": requests.saturating_sub(runs),
+        "joined": joined,
         "cache_hits":cache_hits,
         "peak_concurrency": peak_concurrency(entries),
         "total_wait_ms": total_wait,
@@ -468,6 +470,21 @@ mod tests {
         assert_eq!(inspect["accepted"], 3);
         assert_eq!(inspect["duration_ms"], 400);
         assert!(inspect.get("run").is_none() && inspect.get("outcome").is_none());
+    }
+
+    #[test]
+    fn missing_receipts_after_a_crash_do_not_hide_another_runs_joins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lost = write(root, "lost", &run("lost", 0, None, 0));
+        finish(&lost, "lost", 1, 0);
+        let ok = write(root, "ok", &run("ok", 2, Some(3), 2));
+        finish(&ok, "succeeded", 10, 1);
+        fs::write(ok.join("accepted/replay.cache"), "").unwrap();
+        let stats = stats(&entries(root).unwrap());
+        assert_eq!(stats["joined"], 1);
+        assert_eq!(stats["avoided_runs"], 1);
+        assert_eq!(stats["cache_hits"], 1);
     }
 
     #[test]

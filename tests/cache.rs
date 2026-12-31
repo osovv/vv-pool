@@ -76,7 +76,8 @@ fn success_replays_both_streams_and_the_same_id_across_worktrees_after_restart()
 fn bypass_refreshes_and_failure_never_resurrects_an_older_success() {
     let fx = Fixture::new();
     let repo = fx.init_repo("checkout");
-    let opts = ["--cache", "1h"];
+    let path = fx.io_path("latest-id");
+    let opts = ["--cache", "1h", "--id-file", path.to_str().unwrap()];
     assert!(check(&fx, &repo, &opts, &[]).success());
     let hit = check(&fx, &repo, &opts, &[("VV_POOL_VERBOSE", "1")]);
     assert!(hit.stderr_text().contains("cache-hit"));
@@ -91,8 +92,13 @@ fn bypass_refreshes_and_failure_never_resurrects_an_older_success() {
     assert_eq!(check(&fx, &repo, &opts, &[("RESULT", "8")]).code, Some(8));
     assert!(check(&fx, &repo, &opts, &[]).success());
     assert_eq!(starts(&fx), 4);
+    let previous = wait_id_file(&path, SHORT);
     assert!(check(&fx, &repo, &opts, &[("VV_POOL_NO_CACHE", "1")]).success());
+    let refreshed = wait_id_file(&path, SHORT);
+    assert_ne!(previous, refreshed);
+    fs::remove_file(&path).unwrap();
     assert!(check(&fx, &repo, &opts, &[]).success());
+    assert_eq!(refreshed, wait_id_file(&path, SHORT));
     assert_eq!(starts(&fx), 5);
     assert!(check(&fx, &repo, &[], &[]).success());
     assert!(check(&fx, &repo, &opts, &[]).success());
@@ -226,6 +232,47 @@ fn missing_or_damaged_output_and_dirty_or_different_inputs_are_misses() {
 }
 
 #[test]
+fn cancelled_or_stale_refresh_supersedes_a_cached_pass() {
+    for reason in ["cancelled", "stale"] {
+        let fx = Fixture::new();
+        let repo = fx.init_repo("invalidate");
+        let script = fx.barrier_script("hold.sh");
+        let path = fx.io_path("id");
+        let opts = ["--cache", "30m", "--id-file", path.to_str().unwrap()];
+        let start = |mark: &str, force: &str| {
+            fx.spawn_dedupe(
+                &script,
+                &opts,
+                &repo,
+                &[("VV_MARK", mark), ("VV_POOL_FORCE", force)],
+                &[],
+            )
+        };
+        fx.release("original");
+        assert!(start("original", "0").wait_output(WAIT).success());
+        assert!(start("cached", "0").wait_output(WAIT).success());
+        assert_eq!(fx.started_count(), 1);
+        let mut refresh = start("refresh", "1");
+        assert!(wait_until(WAIT, || fx.started_count() == 2));
+        let id = wait_id_file(&path, SHORT);
+        if reason == "cancelled" {
+            assert!(fx.run(&["cancel", &id], None, &[]).success());
+        } else {
+            fs::write(repo.join("extra"), "change").unwrap();
+            fx.release("refresh");
+        }
+        assert!(!refresh.wait_output(WAIT).success());
+        assert_eq!(find_run(&fx, &id).unwrap()["status"], reason);
+        if reason == "stale" {
+            fs::remove_file(repo.join("extra")).unwrap();
+        }
+        fx.release("after");
+        assert_eq!(start("after", "0").wait_output(WAIT).stdout, b"out-after\n");
+        assert_eq!(fx.started_marks(), ["original", "refresh", "after"]);
+    }
+}
+
+#[test]
 fn invalid_cache_options_never_start_work() {
     let fx = Fixture::new();
     for ttl in ["0s", "3", "10ms", "-1h", "18446744073709551615d"] {
@@ -240,6 +287,50 @@ fn invalid_cache_options_never_start_work() {
         Some(2)
     );
     assert!(runs_list(&fx).is_empty());
+}
+
+// Simulate elapsed time on the same recorded run without changing the clock.
+fn age(fx: &Fixture, id: &str, include_end: bool) {
+    let dir = fx.home().join("runs").join(id);
+    for (name, field) in [("run.json", "started_ms"), ("result.json", "ended_ms")] {
+        if name == "result.json" && !include_end {
+            break;
+        }
+        let path = dir.join(name);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value[field] = (value[field].as_u64().unwrap() - 120_000).into();
+        if name == "run.json" {
+            value["created_ms"] = (value["created_ms"].as_u64().unwrap() - 120_000).into();
+        }
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn joining_cannot_enable_or_extend_the_creators_cache_policy() {
+    for producer in [&[][..], &["--cache", "1m"][..]] {
+        let fx = Fixture::new();
+        let repo = fx.init_repo("policy");
+        let script = fx.barrier_script("live.sh");
+        let mut a = fx.spawn_dedupe(&script, producer, &repo, &[], &[]);
+        assert!(wait_until(WAIT, || fx.started_count() == 1));
+        let path = fx.io_path("id");
+        let opts = ["--cache", "1h", "--id-file", path.to_str().unwrap()];
+        let mut b = fx.spawn_dedupe(&script, &opts, &repo, &[], &[]);
+        let id = wait_id_file(&path, WAIT);
+        wait_run(&fx, &id, |row| row["requests"] == 2, WAIT);
+        fx.release("default");
+        assert!(a.wait_output(WAIT).success() && b.wait_output(WAIT).success());
+        assert_eq!(fx.started_count(), 1);
+        if !producer.is_empty() {
+            age(&fx, &id, true);
+        }
+        let mut next = fx.spawn_dedupe(&script, &opts, &repo, &[], &[]);
+        assert!(next.wait_output(WAIT).success());
+        assert_ne!(id, wait_id_file(&path, SHORT));
+        assert_eq!(fx.started_count(), 2);
+    }
 }
 
 #[test]
@@ -257,27 +348,14 @@ fn shorter_ttl_wins_in_both_directions_and_hits_do_not_renew_it() {
         assert!(out.success(), "{}", out.stderr_text());
         wait_id_file(&file, SHORT)
     };
-    // Simulate elapsed time on the same recorded run, without sleeping or
-    // changing the real clock. Both start and end stay chronologically valid.
-    let age = |id: &str| {
-        let dir = fx.home().join("runs").join(id);
-        for (name, field) in [("run.json", "started_ms"), ("result.json", "ended_ms")] {
-            let path = dir.join(name);
-            let mut value: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            value[field] = (value[field].as_u64().unwrap() - 120_000).into();
-            if name == "run.json" {
-                value["created_ms"] = (value["created_ms"].as_u64().unwrap() - 120_000).into();
-            }
-            fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
-        }
-    };
     let first = run("1d");
-    age(&first);
+    age(&fx, &first, false);
+    assert_eq!(first, run("1m"), "TTL must start at completion");
+    age(&fx, &first, true);
     assert_eq!(first, run("1h"));
     let short = run("1m");
     assert_ne!(first, short);
-    age(&short);
+    age(&fx, &short, true);
     assert_ne!(short, run("1h"));
     assert_eq!(starts(&fx), 3);
 }

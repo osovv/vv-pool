@@ -3,9 +3,9 @@
 use crate::{
     journal,
     model::{Outcome, Run, now},
-    store::{read, save, valid_id},
+    store::{TIME_UNITS, amount, read, save, valid_id},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -85,30 +85,23 @@ impl Policy {
 }
 
 pub fn ttl(text: &str) -> Result<u64> {
-    let (number, unit) = text
-        .split_at_checked(text.len().saturating_sub(1))
-        .unwrap_or_default();
     ensure!(
-        number.bytes().all(|b| b.is_ascii_digit()),
+        text.as_bytes().first().is_some_and(u8::is_ascii_digit),
         "expected a positive duration such as 30m"
     );
-    let scale = match unit {
-        "s" => 1_000,
-        "m" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        _ => anyhow::bail!("expected s, m, h or d (for example 30m)"),
-    };
-    number
-        .parse::<u64>()?
-        .checked_mul(scale)
-        .filter(|n| *n > 0)
-        .ok_or_else(|| anyhow::anyhow!("duration must be positive and fit in milliseconds"))
+    amount(text, &TIME_UNITS)
+        .context("expected a positive duration in s, m, h or d (for example 30m)")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seconds_are_supported_for_cache_but_not_log_retention() {
+        assert_eq!(ttl("30s").unwrap(), 30_000);
+        assert!(amount("30s", &TIME_UNITS[1..]).is_err());
+        assert_eq!(amount("7d", &TIME_UNITS[1..]).unwrap(), 604_800_000);
+    }
     #[test]
     fn age_is_bounded_and_clock_rollback_is_a_miss() {
         assert!(fresh(100, 100, 10));
