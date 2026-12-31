@@ -6,6 +6,7 @@
 //! trailing incomplete record so a crashed writer never causes a torn read.
 
 use crate::model::{self, Outcome};
+use crate::store::journal_path;
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -15,7 +16,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub const JOURNAL_FILE: &str = "journal";
+#[cfg(test)]
+const JOURNAL_FILE: &str = "journal";
 pub const RESULT_FILE: &str = "result.json";
 
 const TAG_STDOUT: u8 = 0;
@@ -36,7 +38,7 @@ impl Writer {
         fs::create_dir_all(dir)
             .with_context(|| format!("create run directory {}", dir.display()))?;
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        let path = dir.join(JOURNAL_FILE);
+        let path = journal_path(dir);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -265,7 +267,7 @@ pub fn replay(
     stderr: Option<bool>,
     interrupt: &AtomicBool,
 ) -> Result<()> {
-    let journal_path = dir.join(JOURNAL_FILE);
+    let journal_path = journal_path(dir);
     let mut file: Option<File> = None;
     let mut consumed = 0u64;
     let mut pending: Vec<u8> = Vec::new();
@@ -410,13 +412,13 @@ pub fn gc(runs: &Path, retention_ms: u64, max_bytes: u64) -> Result<()> {
             Ok(Some(outcome)) => outcome,
             _ => continue,
         };
-        let journal = path.join(JOURNAL_FILE);
+        let journal = journal_path(&path);
         let size = match fs::symlink_metadata(&journal) {
             Ok(meta) if meta.is_file() => meta.len(),
             _ => continue,
         };
         entries.push(GcEntry {
-            path: journal,
+            path,
             ended_ms: outcome.ended_ms,
             size,
         });
@@ -455,16 +457,15 @@ pub fn gc(runs: &Path, retention_ms: u64, max_bytes: u64) -> Result<()> {
     Ok(())
 }
 
-fn try_remove_journal(path: &Path) -> Result<bool> {
-    if let Some(dir) = path.parent()
-        && let Ok(pins) = fs::read_dir(dir.join("readers"))
-    {
+fn try_remove_journal(dir: &Path) -> Result<bool> {
+    if let Ok(pins) = fs::read_dir(dir.join("readers")) {
         for pin in pins {
             if crate::store::lock(&pin?.path())?.is_none() {
                 return Ok(false);
             }
         }
     }
+    let path = &journal_path(dir);
     let file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),

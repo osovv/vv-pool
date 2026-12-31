@@ -41,6 +41,9 @@ impl Job {
 
     fn finished(&self) -> Result<bool> {
         if self.dir.join("quarantine").exists() {
+            if !self.dir.join("result.json").exists() {
+                failed(&self.dir, "lost")?;
+            }
             return Ok(false);
         }
         if self.dir.join("result.json").exists() {
@@ -53,13 +56,10 @@ impl Job {
             return Ok(true);
         }
         let intent = self.dir.join("intent");
-        if intent.exists() {
-            let boot = runner::boot_id();
-            if boot.is_empty() || fs::read_to_string(intent)? == boot {
-                File::create(self.dir.join("quarantine"))?;
-                failed(&self.dir, "lost")?;
-                return Ok(false);
-            }
+        if intent.exists() && !runner::rebooted(&self.dir) {
+            File::create(self.dir.join("quarantine"))?;
+            failed(&self.dir, "lost")?;
+            return Ok(false);
         }
         failed(&self.dir, "lost")?;
         Ok(true)
@@ -80,11 +80,8 @@ impl Queue {
             if !dir.join("run.json").exists() {
                 continue;
             }
-            if dir.join("quarantine").exists() {
-                let boot = runner::boot_id();
-                if !boot.is_empty() && fs::read_to_string(dir.join("intent"))? != boot {
-                    fs::remove_file(dir.join("quarantine"))?;
-                }
+            if dir.join("quarantine").exists() && runner::rebooted(&dir) {
+                fs::remove_file(dir.join("quarantine"))?;
             }
             if dir.join("result.json").exists() && !dir.join("quarantine").exists() {
                 continue;
@@ -103,7 +100,7 @@ impl Queue {
         Ok(Self {
             root: root.to_owned(),
             jobs,
-            limits: limits(root)?,
+            limits: limits()?,
         })
     }
 
@@ -120,6 +117,11 @@ impl Queue {
                             && !j.dir.join("quarantine").exists()
                     })
                     .ok_or_else(|| anyhow::anyhow!("run is not cancellable"))?;
+                let _guard = decision(&job.dir)?;
+                ensure!(
+                    !job.dir.join("finalizing").exists() && !job.dir.join("result.json").exists(),
+                    "run has finished"
+                );
                 File::create(job.dir.join("cancel"))?;
                 Ok(id)
             }
@@ -145,6 +147,7 @@ impl Queue {
                     let id = id()?;
                     let dir = self.root.join("runs").join(&id);
                     fs::create_dir(&dir)?;
+                    prepare_journal(&dir)?;
                     fs::create_dir(dir.join("accepted"))?;
                     fs::create_dir(dir.join("readers"))?;
                     // Raw arguments may include access tokens.
@@ -225,19 +228,16 @@ impl Queue {
             if job.run.slot.is_some() {
                 continue;
             }
-            let Some((owner, spec)) = job.waiting.pop_front() else {
-                continue;
-            };
             let slot = slots.iter().position(|f| *f).unwrap();
             slots[slot] = false;
             capacity -= 1;
             job.run.slot = Some(slot);
             job.run.started_ms = Some(now());
             job.persist()?;
-            job.waiting.clear();
+            let candidates = std::mem::take(&mut job.waiting);
             // If launch is interrupted, reconcile from the inherited lock and
             // durable intent next tick. Never submit the same attempt twice.
-            if runner::launch(&self.root, &job.run, &owner, &spec, self.limits.per_run).is_err() {
+            if runner::launch(&self.root, &job.run, candidates, self.limits.per_run).is_err() {
                 File::create(job.dir.join("closed"))?;
             }
         }
@@ -317,7 +317,7 @@ fn connect(root: &Path) -> Result<UnixStream> {
             && let Some(guard) = lock(&root.join("coordinator.lock"))?
         {
             drop(guard);
-            limits(root)?;
+            limits()?;
             let mut child = internal(root, "__coordinate")?.spawn()?;
             launched = true;
             thread::spawn(move || {

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use coordinator::{Message, send};
 use model::{Outcome, Spec};
-use signal_hook::{consts::signal::*, flag};
+use signal_hook::{consts::signal::*, low_level};
 use std::{
     env,
     ffi::OsString,
@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::Duration,
@@ -101,16 +101,23 @@ fn run_dir(root: &Path, id: &str) -> Result<PathBuf> {
 
 // Clients read the journal directly. If the coordinator dies while a reader
 // waits, restart it for reconciliation, never resubmit the command.
-fn watch(root: &Path, dir: &Path) {
+fn watch(root: &Path, dir: &Path) -> Arc<AtomicBool> {
+    let failed = Arc::new(AtomicBool::new(false));
+    let stop = failed.clone();
     let (root, dir) = (root.to_owned(), dir.to_owned());
     thread::spawn(move || {
         while !dir.join("result.json").exists() {
             thread::sleep(Duration::from_millis(300));
-            if matches!(lock(&root.join("coordinator.lock")), Ok(Some(_))) {
-                let _ = send(&root, &Message::Ping);
+            if !dir.join("result.json").exists()
+                && !matches!(lock(&root.join("coordinator.lock")), Ok(None))
+                && send(&root, &Message::Ping).is_err()
+            {
+                stop.store(true, Ordering::Relaxed);
+                break;
             }
         }
     });
+    failed
 }
 
 fn exit(outcome: Outcome) -> i32 {
@@ -120,7 +127,7 @@ fn exit(outcome: Outcome) -> i32 {
     outcome.code
 }
 
-fn client(root: &Path, cli: Cli, interrupt: &AtomicBool, mask: u32) -> Result<i32> {
+fn client(root: &Path, cli: Cli, mask: u32) -> Result<i32> {
     if let Some(action) = cli.action {
         match action {
             Action::Status { json } => report::show(root, "status", None, json)?,
@@ -138,21 +145,25 @@ fn client(root: &Path, cli: Cli, interrupt: &AtomicBool, mask: u32) -> Result<i3
                 stderr,
             } => {
                 let dir = run_dir(root, &id)?;
-                if follow {
+                let lost = if follow {
                     watch(root, &dir)
-                }
+                } else {
+                    Arc::default()
+                };
                 journal::replay(
                     &dir,
                     follow,
                     tail,
                     (stdout || stderr).then_some(stderr),
-                    interrupt,
+                    &lost,
                 )?;
+                ensure!(!lost.load(Ordering::Relaxed), "coordinator unavailable");
             }
             Action::Wait { id } => {
                 let dir = run_dir(root, &id)?;
-                watch(root, &dir);
-                while !interrupt.load(Ordering::Relaxed) {
+                let lost = watch(root, &dir);
+                loop {
+                    ensure!(!lost.load(Ordering::Relaxed), "coordinator unavailable");
                     if dir.join("result.json").exists() {
                         return Ok(exit(read(&dir.join("result.json"))?));
                     }
@@ -204,11 +215,9 @@ fn client(root: &Path, cli: Cli, interrupt: &AtomicBool, mask: u32) -> Result<i3
     if let Some(path) = cli.id_file {
         fs::write(path, format!("{run_id}\n"))?;
     }
-    watch(root, &dir);
-    journal::replay(&dir, true, None, None, interrupt)?;
-    if interrupt.load(Ordering::Relaxed) {
-        return Ok(130);
-    }
+    let lost = watch(root, &dir);
+    journal::replay(&dir, true, None, None, &lost)?;
+    ensure!(!lost.load(Ordering::Relaxed), "coordinator unavailable");
     let result: Outcome = read(&dir.join("result.json"))?;
     if matches!(result.status.as_str(), "succeeded" | "failed") {
         if let Message::Submit {
@@ -230,6 +239,10 @@ fn client(root: &Path, cli: Cli, interrupt: &AtomicBool, mask: u32) -> Result<i3
 fn run() -> Result<i32> {
     // SAFETY: set once before creating any threads. All state is user-private.
     let mask = unsafe { libc::umask(0o077) };
+    // SAFETY: restore child wait semantics before spawning any threads.
+    unsafe {
+        libc::signal(SIGCHLD, libc::SIG_DFL);
+    }
     #[cfg(target_os = "macos")]
     let mask = u32::from(mask);
     match env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
@@ -241,18 +254,14 @@ fn run() -> Result<i32> {
         _ => {}
     }
     let cli = Cli::parse();
-    let interrupt = Arc::new(AtomicBool::new(false));
-    let signal = Arc::new(AtomicUsize::new(0));
     for sig in [SIGINT, SIGTERM, SIGHUP] {
-        flag::register_usize(sig, signal.clone(), sig as usize)?;
-        flag::register(sig, interrupt.clone())?;
+        // SAFETY: _exit is async-signal-safe. Kernel descriptor cleanup drops
+        // our lease immediately, including when a downstream pipe is full.
+        unsafe {
+            low_level::register(sig, move || low_level::exit(128 + sig))?;
+        }
     }
-    let result = client(&home()?, cli, &interrupt, mask);
-    let sig = signal.load(Ordering::Relaxed);
-    if sig != 0 {
-        return Ok(128 + sig as i32);
-    }
-    result
+    client(&home()?, cli, mask)
 }
 
 fn main() {

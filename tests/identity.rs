@@ -38,11 +38,11 @@ fn equal_worktrees_share_but_other_commits_and_clones_do_not() {
     fx.git(&repo, &["commit", "--allow-empty", "-q", "-m", "same tree"]);
     let second_commit = fx.head(&repo);
     assert_ne!(first_commit, second_commit);
+    let wt_diff = fx.worktree_add(&repo, "wt-diff", &first_commit);
     assert_eq!(
         fx.git(&repo, &["rev-parse", "HEAD^{tree}"]),
-        fx.git(&repo, &["rev-parse", "HEAD^{tree}"])
+        fx.git(&wt_diff, &["rev-parse", "HEAD^{tree}"])
     );
-    let wt_diff = fx.worktree_add(&repo, "wt-diff", &first_commit);
     let base = fx.started_count();
     let a = fx.spawn_dedupe(&script, &[], &repo, &[], &[]);
     let b = fx.spawn_dedupe(&script, &[], &wt_diff, &[], &[]);
@@ -434,7 +434,7 @@ fn changed_running_source_invalidates_result_for_every_requester() {
         |row| row["status"] == "running" && row["requests"].as_u64().unwrap_or(0) >= 2,
         WAIT,
     );
-    assert_eq!(fx.started_count(), 1);
+    assert!(wait_until(WAIT, || fx.started_count() == 1));
 
     fs::write(repo.join("tracked.txt"), "changed while running\n").unwrap();
     fx.release("default");
@@ -469,6 +469,7 @@ fn changed_follower_is_stale_while_stable_source_succeeds() {
     let mut source = fx.spawn_dedupe(&script, &options, &repo, &[], &[]);
     let id = wait_id_file(&id_path, WAIT);
     wait_run(&fx, &id, |row| row["status"] == "running", WAIT);
+    assert!(wait_until(WAIT, || fx.started_count() == 1));
     let mut follow = fx.spawn_dedupe(&script, &[], &follower, &[], &[]);
     wait_run(
         &fx,

@@ -145,7 +145,14 @@ while [ ! -f "$state/release-all" ]; do
 done &
 child=$!
 echo "$child" > "$state/desc.pid"
+echo $$ > "$state/leader.pid"
 echo ready > "$state/ready"
+i=0
+while [ ! -f "$state/exit" ] && [ ! -f "$state/release-all" ]; do
+  i=$((i+1))
+  [ "$i" -gt 3000 ] && exit 1
+  sleep 0.02
+done
 exit 0
 "#
     );
@@ -159,9 +166,15 @@ exit 0
     let child_pid = read_pid(&fx.state_file("desc.pid"), SHORT);
     assert!(is_alive(child_pid));
 
-    // The slot stays occupied and the group is still alive while a descendant
-    // holds the pipes after the leader exits.
-    let block_script = fx.barrier_script("block.sh");
+    // Queue before the leader exits. Check from *inside* the next command,
+    // before even recording its start: checking only after both clients
+    // finish would miss overlap. Signal zero is a probe, not a cleanup action.
+    let barrier = fx.barrier_script("block.sh");
+    let probe = format!(
+        "if kill -0 {child_pid} 2>/dev/null; then echo overlap >&2; exit 42; fi\nexec /bin/sh {}\n",
+        sh_quote(&barrier)
+    );
+    let block_script = fx.write_script("probe.sh", &probe);
     let block_id_path = fx.io_path("blocker-id");
     let block_id_text = block_id_path.to_string_lossy().into_owned();
     let block_options = ["--id-file", block_id_text.as_str()];
@@ -173,7 +186,25 @@ exit 0
         &[],
     );
     let follower_id = wait_id_file(&block_id_path, SHORT);
-    thread::sleep(Duration::from_millis(200));
+    wait_run(&fx, &follower_id, |row| row["status"] == "queued", SHORT);
+    let leader_pid = read_pid(&fx.state_file("leader.pid"), SHORT);
+    fs::write(fx.state_file("exit"), b"").unwrap();
+    // Reparenting independently observes leader exit even if not yet reaped.
+    assert!(
+        wait_until(SHORT, || {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "ppid=", "-p", &child_pid.to_string()])
+                .output()
+                .unwrap();
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<i32>()
+                    .is_ok_and(|ppid| ppid != leader_pid)
+        }),
+        "leader did not exit while descendant held the pipes"
+    );
+    assert!(is_alive(child_pid));
     assert_eq!(
         fx.started_count(),
         0,
@@ -182,37 +213,28 @@ exit 0
     let follower_row = find_run(&fx, &follower_id).expect("queued run visible");
     assert_eq!(follower_row["status"], "queued");
 
-    // Cancel racing the leader exit may succeed or observe a closed run; both
-    // are safe only if the descendant is terminated and the slot is released.
     let cancel = fx.run(&["cancel", leader_id.as_str()], None, &[]);
-    let _ = cancel.code;
+    assert_eq!(cancel.code, Some(0), "{}", cancel.stderr_text());
 
-    let leader_stdout = leader_client.wait_output(WAIT);
-    let _ = leader_stdout.code;
-    let row = wait_status_in(
-        &fx,
-        &leader_id,
-        &["cancelled", "incomplete", "failed"],
-        WAIT,
-    );
-    assert_ne!(
-        row["status"], "succeeded",
-        "lingering descendant must not be success"
-    );
+    let leader_out = leader_client.wait_output(WAIT);
+    assert_eq!(leader_out.code, Some(143), "{}", leader_out.stderr_text());
+    assert!(leader_out.stderr_text().contains("cancelled"));
+    let row = wait_status_in(&fx, &leader_id, &["cancelled"], WAIT);
+    assert_eq!(row["code"], 143);
     assert!(
         wait_dead(child_pid, SHORT),
         "descendant must be terminated before slot release"
     );
 
     assert!(
-        wait_until(WAIT, || fx.started_count() == 1),
+        wait_until(WAIT, || fx.started_count() == 1 || !follower.is_running()),
         "slot was not released after group termination: {:?}",
         fx.started_marks()
     );
-    assert_eq!(fx.started_marks(), vec!["next".to_owned()]);
     fx.release("next");
     let out = follower.wait_output(WAIT);
     assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    assert_eq!(fx.started_marks(), vec!["next".to_owned()]);
     assert_eq!(out.stdout_text(), "out-next\n");
     let follower_row = wait_run(&fx, &follower_id, |row| row["status"] == "succeeded", WAIT);
     assert_eq!(follower_row["requests"], 1);
@@ -444,6 +466,26 @@ fn nested_invocation_fails_fast_with_diagnostic() {
 
 #[test]
 fn joining_a_run_racing_with_cancel_finishes_without_hanging() {
+    check_join_cancel(JoinOrder::Concurrent);
+}
+
+#[test]
+fn joining_before_cancel_receives_same_cancellation() {
+    check_join_cancel(JoinOrder::Before);
+}
+
+#[test]
+fn joining_after_cancel_starts_fresh_run() {
+    check_join_cancel(JoinOrder::After);
+}
+
+enum JoinOrder {
+    Before,
+    Concurrent,
+    After,
+}
+
+fn check_join_cancel(order: JoinOrder) {
     let fx = Fixture::new();
     let repo = fx.init_repo("race-repo");
     let script = fx.barrier_script("block.sh");
@@ -456,19 +498,64 @@ fn joining_a_run_racing_with_cancel_finishes_without_hanging() {
     wait_run(&fx, &id, |row| row["status"] == "running", WAIT);
     assert!(wait_until(WAIT, || fx.started_count() == 1));
 
-    let mut joiner = fx.spawn_dedupe(&script, &[], &repo, &[], &[]);
-    let mut cancel = fx.spawn(&["cancel", id.as_str()], None, &[]);
-    let cancel_out = cancel.wait_output(WAIT);
-    assert_eq!(cancel_out.code, Some(0), "{}", cancel_out.stderr_text());
-    // Allow a request admitted after cancellation to start a fresh run and finish.
-    fx.release("default");
+    let join_path = fx.io_path("join-id");
+    let join = || {
+        fx.spawn_dedupe(
+            &script,
+            &["--id-file", join_path.to_str().unwrap()],
+            &repo,
+            &[],
+            &[],
+        )
+    };
+    let cancel = || {
+        let out = fx.run(&["cancel", &id], None, &[]);
+        assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    };
+    let mut joiner = match order {
+        JoinOrder::After => {
+            cancel();
+            join()
+        }
+        JoinOrder::Before | JoinOrder::Concurrent => {
+            let proc = join();
+            if matches!(order, JoinOrder::Before) {
+                assert_eq!(wait_id_file(&join_path, SHORT), id);
+            }
+            cancel();
+            proc
+        }
+    };
+    let join_id = wait_id_file(&join_path, SHORT);
+    if matches!(order, JoinOrder::After) {
+        assert_ne!(join_id, id);
+    }
     let owner_out = owner.wait_output(WAIT);
-    let joiner_out = joiner.wait_output(WAIT);
-    assert!(!owner_out.success(), "cancelled owner must not succeed");
-    let _ = joiner_out.code;
+    assert_eq!(owner_out.code, Some(143), "{}", owner_out.stderr_text());
+    assert!(owner_out.stderr_text().contains("cancelled"));
     let row = wait_status_in(&fx, &id, &["cancelled"], WAIT);
-    assert!(row["requests"].as_u64().unwrap_or(0) >= 1);
-    assert!(fx.started_count() <= 2, "unexpected duplicate starts");
+    assert_eq!(row["code"], 143);
+    assert_eq!(row["accepted"], 0);
+    if join_id == id {
+        let out = joiner.wait_output(WAIT);
+        assert_eq!(out.code, owner_out.code);
+        assert!(out.stderr_text().contains("cancelled"));
+        assert_eq!(row["requests"], 2);
+        assert_eq!(fx.started_count(), 1);
+    } else {
+        assert_eq!(row["requests"], 1);
+        assert!(wait_until(WAIT, || fx.started_count() == 2));
+        fx.release("default");
+        let out = joiner.wait_output(WAIT);
+        assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+        assert_eq!(out.stdout, b"out-default\n");
+        assert_eq!(out.stderr, b"err-default\n");
+        let fresh = wait_status_in(&fx, &join_id, &["succeeded"], WAIT);
+        assert_eq!(fresh["requests"], 1);
+        assert_eq!(fresh["accepted"], 1);
+        assert_eq!(fresh["code"], 0);
+        assert_eq!(fx.started_count(), 2);
+    }
 }
 
 #[test]

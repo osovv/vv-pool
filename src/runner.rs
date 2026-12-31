@@ -1,6 +1,7 @@
 use crate::{identity, model::*, store::*, supervisor};
 use anyhow::{Result, ensure};
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::{self, Write},
     os::{
@@ -15,12 +16,17 @@ use std::{
 
 // Keep the same open file description locked across exec: there must be no
 // interval where a new coordinator can mistake an admitted run for a dead one.
-pub fn launch(root: &Path, run: &Run, owner: &str, spec: &Spec, max: u64) -> Result<()> {
+pub fn launch(
+    root: &Path,
+    run: &Run,
+    candidates: VecDeque<(String, Spec)>,
+    max: u64,
+) -> Result<()> {
     let dir = root.join("runs").join(&run.id);
     let guard = lock(&dir.join("slot"))?.ok_or_else(|| anyhow::anyhow!("slot already locked"))?;
     let fd = guard.as_raw_fd();
     let mut cmd = internal(root, "__supervise")?;
-    cmd.args([&run.id, owner, &fd.to_string(), &max.to_string()])
+    cmd.args([&run.id, &fd.to_string(), &max.to_string()])
         .stdin(Stdio::piped());
     // SAFETY: only async-signal-safe fcntl between fork and exec.
     unsafe {
@@ -31,7 +37,7 @@ pub fn launch(root: &Path, run: &Run, owner: &str, spec: &Spec, max: u64) -> Res
             Ok(())
         });
     }
-    let data = serde_json::to_vec(spec)?;
+    let data = serde_json::to_vec(&candidates)?;
     let mut child = cmd.spawn()?;
     let mut input = child.stdin.take().unwrap();
     thread::spawn(move || {
@@ -43,13 +49,12 @@ pub fn launch(root: &Path, run: &Run, owner: &str, spec: &Spec, max: u64) -> Res
 
 pub fn supervise(root: &Path, args: &[String]) -> Result<()> {
     ensure!(
-        args.len() == 4 && valid_id(&args[0]) && valid_id(&args[1]),
+        args.len() == 3 && valid_id(&args[0]),
         "invalid supervisor arguments"
     );
     let dir = root.join("runs").join(&args[0]);
-    let owner = &args[1];
-    let fd: i32 = args[2].parse()?;
-    let max = args[3].parse()?;
+    let fd: i32 = args[1].parse()?;
+    let max = args[2].parse()?;
     // SAFETY: the parent explicitly transferred this descriptor to this
     // internal entry point. Never let the actual command inherit it.
     ensure!(
@@ -58,15 +63,18 @@ pub fn supervise(root: &Path, args: &[String]) -> Result<()> {
     );
     let _guard = unsafe { File::from_raw_fd(fd) };
     let run: Run = read(&dir.join("run.json"))?;
-    let spec: Spec = match serde_json::from_reader(io::stdin().lock()) {
+    let candidates: Vec<(String, Spec)> = match serde_json::from_reader(io::stdin().lock()) {
         Ok(s) => s,
         Err(_) => return failed(&dir, "lost"),
     };
-    if run.key.is_some() && identity::key(&spec) != run.key {
+    let Some((owner, spec)) = candidates
+        .into_iter()
+        .find(|(_, spec)| run.key.is_none() || identity::key(spec) == run.key)
+    else {
         return failed(&dir, "stale");
-    }
+    };
     if run.key.is_none() {
-        let (root, dir, owner) = (root.to_owned(), dir.clone(), owner.clone());
+        let (root, dir) = (root.to_owned(), dir.clone());
         thread::spawn(move || {
             while owner_alive(&root, &owner) {
                 thread::sleep(Duration::from_millis(40));
@@ -81,6 +89,15 @@ pub fn supervise(root: &Path, args: &[String]) -> Result<()> {
     fs::write(dir.join("intent"), boot_id())?;
     let mut outcome = supervisor::execute(&dir, &spec, max);
     File::create(dir.join("closed"))?;
+    {
+        let _guard = decision(&dir)?;
+        File::create(dir.join("finalizing"))?;
+        if dir.join("cancel").exists() && matches!(outcome.status.as_str(), "succeeded" | "failed")
+        {
+            outcome.status = "cancelled".into();
+            outcome.code = 143;
+        }
+    }
     if run.key.is_some()
         && identity::key(&spec) != run.key
         && matches!(outcome.status.as_str(), "succeeded" | "failed")
@@ -89,6 +106,25 @@ pub fn supervise(root: &Path, args: &[String]) -> Result<()> {
         outcome.code = 125;
     }
     save(&dir.join("result.json"), &outcome)
+}
+
+pub fn rebooted(dir: &Path) -> bool {
+    fn uuid(value: &str) -> bool {
+        value.len() == 36
+            && value.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    }
+    let Ok(previous) = fs::read_to_string(dir.join("intent")) else {
+        return false;
+    };
+    let current = boot_id();
+    let (a, b) = (previous.trim(), current.trim());
+    uuid(a) && uuid(b) && !a.eq_ignore_ascii_case(b)
 }
 
 pub fn boot_id() -> String {

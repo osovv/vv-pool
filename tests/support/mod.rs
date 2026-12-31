@@ -298,12 +298,30 @@ impl Fixture {
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        self.capture(cmd, None)
+    }
+
+    pub fn spawn_piped(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+    ) -> (Proc, std::io::PipeReader, std::io::PipeWriter) {
+        let mut cmd = self.command(args);
+        cmd.current_dir(cwd);
+        let (reader, writer) = std::io::pipe().unwrap();
+        let proc = self.capture(cmd, Some(writer.try_clone().unwrap().into()));
+        (proc, reader, writer)
+    }
+
+    fn capture(&self, mut cmd: Command, stdout: Option<Stdio>) -> Proc {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let out_path = self.work.join("io").join(format!("stdout-{n}"));
         let err_path = self.work.join("io").join(format!("stderr-{n}"));
-        cmd.stdout(Stdio::from(
-            File::create(&out_path).expect("create stdout capture file"),
-        ));
+        cmd.stdout(stdout.unwrap_or_else(|| {
+            File::create(&out_path)
+                .expect("create stdout capture file")
+                .into()
+        }));
         cmd.stderr(Stdio::from(
             File::create(&err_path).expect("create stderr capture file"),
         ));
@@ -321,14 +339,6 @@ impl Fixture {
         proc.wait_output(WAIT)
     }
 
-    pub fn spawn_shell(&self, script: &str, args: &[&str]) -> Proc {
-        let mut argv: Vec<String> = vec!["-c".into(), script.into(), "sh".into()];
-        for arg in args {
-            argv.push((*arg).into());
-        }
-        self.spawn(&argv, None, &[])
-    }
-
     pub fn write_script(&self, name: &str, content: &str) -> String {
         let path = self.work.join("scripts").join(name);
         if let Some(parent) = path.parent() {
@@ -341,7 +351,7 @@ impl Fixture {
 
     pub fn barrier_script(&self, name: &str) -> String {
         let template = r#"#!/bin/sh
-state='@STATE@'
+state=@STATE@
 mark="${VV_MARK:-default}"
 lock="$state/lock"
 i=0
@@ -350,7 +360,6 @@ while ! mkdir "$lock" 2>/dev/null; do
   [ "$i" -gt 1000 ] && break
   sleep 0.005
 done
-echo "start $mark" >> "$state/events"
 n=$(cat "$state/active" 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > "$state/active"
@@ -358,6 +367,7 @@ maxn=$(cat "$state/peak" 2>/dev/null || echo 0)
 if [ "$n" -gt "$maxn" ]; then echo "$n" > "$state/peak"; fi
 echo "$$ $mark" >> "$state/pids"
 rmdir "$lock" 2>/dev/null || true
+echo "start $mark" >> "$state/events"
 printf 'out-%s\n' "$mark"
 printf 'err-%s\n' "$mark" >&2
 i=0
@@ -746,6 +756,7 @@ pub fn assert_shared_pair(
     loop {
         if let Some(row) = find_run(fx, &id)
             && row["requests"].as_u64().unwrap_or(0) >= 2
+            && fx.started_count() == base_starts + 1
         {
             break;
         }

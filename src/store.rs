@@ -20,23 +20,63 @@ pub fn valid_id(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-pub fn home() -> Result<PathBuf> {
-    let root = match env::var_os("VV_POOL_HOME") {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(env::var_os("HOME").context("HOME is unset")?).join(".vv-pool"),
+fn location(variable: &str, fallback: &str) -> Result<PathBuf> {
+    if let Some(dir) = env::var_os("VV_POOL_HOME") {
+        return Ok(PathBuf::from(dir));
+    }
+    let base = match env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        Some(dir) => dir,
+        None => PathBuf::from(env::var_os("HOME").context("HOME is unset")?).join(fallback),
     };
+    Ok(base.join("vv-pool"))
+}
+
+fn private(root: &Path) -> Result<()> {
     ensure!(root.is_absolute(), "pool home must be absolute");
-    fs::create_dir_all(&root)?;
-    let meta = fs::symlink_metadata(&root)?;
+    fs::create_dir_all(root)?;
+    let meta = fs::symlink_metadata(root)?;
     // SAFETY: geteuid has no preconditions.
     ensure!(
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
-        "pool home must be a private directory owned by you (chmod 700)"
+        "{} must be a private directory owned by you (chmod 700)",
+        root.display()
     );
+    Ok(())
+}
+
+pub fn home() -> Result<PathBuf> {
+    let root = location("XDG_DATA_HOME", ".local/share")?;
+    private(&root)?;
     for sub in ["runs", "requests"] {
         fs::create_dir_all(root.join(sub))?;
     }
     Ok(root)
+}
+
+// Keep the journal location stable across coordinator restarts, including
+// callers with different cache settings. Deleting cache files cannot remove
+// a run's ownership lock, cancellation request or terminal status.
+pub fn prepare_journal(dir: &Path) -> Result<()> {
+    if env::var_os("VV_POOL_HOME").is_none() {
+        let cache = location("XDG_CACHE_HOME", ".cache")?;
+        private(&cache)?;
+        std::os::unix::fs::symlink(cache, dir.join("cache"))?;
+    }
+    Ok(())
+}
+
+pub fn journal_path(dir: &Path) -> PathBuf {
+    let cache = dir.join("cache");
+    if cache.is_symlink() {
+        cache
+            .join(dir.file_name().unwrap())
+            .with_extension("journal")
+    } else {
+        dir.join("journal")
+    }
 }
 
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -71,6 +111,18 @@ pub fn owner_alive(root: &Path, request: &str) -> bool {
     path.exists() && matches!(lock(&path), Ok(None))
 }
 
+// Serialize explicit cancellation with the supervisor's last cancellation
+// check. Never hold this lock while running the command or probing Git.
+pub fn decision(dir: &Path) -> Result<File> {
+    let guard = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("decision"))?;
+    guard.lock()?;
+    Ok(guard)
+}
+
 pub fn failed(dir: &Path, status: &str) -> Result<()> {
     save(
         &dir.join("result.json"),
@@ -87,11 +139,21 @@ pub fn internal(root: &Path, name: &str) -> Result<Command> {
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg(name)
         .env_clear()
-        .env("VV_POOL_HOME", root)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    for k in [
+        "HOME",
+        "VV_POOL_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        if let Some(v) = env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
     // SAFETY: setsid is async-signal-safe; no allocation after fork.
     unsafe {
         cmd.pre_exec(|| {
@@ -130,7 +192,7 @@ pub struct Limits {
     pub per_run: u64,
 }
 
-pub fn limits(root: &Path) -> Result<Limits> {
+pub fn limits() -> Result<Limits> {
     fn amount(text: &str, units: &[(&str, u64)]) -> Result<u64> {
         for &(suffix, mult) in units {
             if let Some(n) = text.strip_suffix(suffix) {
@@ -143,7 +205,7 @@ pub fn limits(root: &Path) -> Result<Limits> {
         }
         anyhow::bail!("invalid unit in {text}")
     }
-    let path = root.join("config.toml");
+    let path = location("XDG_CONFIG_HOME", ".config")?.join("config.toml");
     let cfg: Config = match fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),

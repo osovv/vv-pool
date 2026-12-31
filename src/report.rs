@@ -75,7 +75,7 @@ fn entry(dir: &Path, run: Run, now_ms: u64) -> Entry {
         (Some(started), _) => now_ms.saturating_sub(started),
         _ => 0,
     };
-    let journal_bytes = fs::metadata(dir.join("journal"))
+    let journal_bytes = fs::metadata(crate::store::journal_path(dir))
         .map(|meta| meta.len())
         .unwrap_or(0);
     Entry {

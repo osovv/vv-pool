@@ -184,7 +184,7 @@ pub fn key(spec: &Spec) -> Option<String> {
         env.get(b"PATH".as_slice()).map(Vec::as_slice),
         &cwd,
         &toplevel,
-    )?;
+    );
 
     encoded.extend((config.env_names.len() as u64).to_be_bytes());
     for name in &config.env_names {
@@ -527,12 +527,7 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(bytes);
 }
 
-fn push_encoded_path(
-    out: &mut Vec<u8>,
-    path_value: Option<&[u8]>,
-    cwd: &Path,
-    root: &Path,
-) -> Option<()> {
+fn push_encoded_path(out: &mut Vec<u8>, path_value: Option<&[u8]>, cwd: &Path, root: &Path) {
     match path_value {
         None => out.push(0),
         Some(value) => {
@@ -540,54 +535,36 @@ fn push_encoded_path(
             let entries: Vec<&[u8]> = value.split(|&b| b == b':').collect();
             out.extend((entries.len() as u64).to_be_bytes());
             for entry in entries {
-                let (tag, bytes) = normalize_path_entry(entry, cwd, root)?;
+                let (tag, bytes) = normalize_path_entry(entry, cwd, root);
                 out.push(tag);
                 push_bytes(out, &bytes);
             }
         }
     }
-    Some(())
 }
 
-fn normalize_path_entry(segment: &[u8], cwd: &Path, root: &Path) -> Option<(u8, Vec<u8>)> {
-    if segment.is_empty() || !segment.starts_with(b"/") {
-        let joined = cwd.join(OsStr::from_bytes(segment));
-        let lexical = lexical_normalize(&joined)?;
-        if let Ok(rel) = lexical.strip_prefix(root) {
-            return Some((b'R', rel.as_os_str().as_bytes().to_vec()));
-        }
-        return Some((b'A', lexical.as_os_str().as_bytes().to_vec()));
-    }
-
-    let path = PathBuf::from(OsString::from_vec(segment.to_vec()));
-    let lexical = lexical_normalize(&path)?;
-    if let Ok(rel) = lexical.strip_prefix(root) {
-        return Some((b'R', rel.as_os_str().as_bytes().to_vec()));
-    }
-    if let Ok(real) = fs::canonicalize(&path)
-        && let Ok(rel) = real.strip_prefix(root)
+fn normalize_path_entry(segment: &[u8], cwd: &Path, root: &Path) -> (u8, Vec<u8>) {
+    let entry = Path::new(OsStr::from_bytes(segment));
+    // Only leading parents of the canonical cwd are safe to resolve. A
+    // component supplied by PATH may be a symlink, or may not exist at all.
+    let mut base = cwd;
+    let mut rest = entry;
+    while base != root
+        && let Ok(tail) = rest.strip_prefix("..")
+        && let Some(parent) = base.parent()
     {
-        return Some((b'R', rel.as_os_str().as_bytes().to_vec()));
+        base = parent;
+        rest = tail;
     }
-    Some((b'A', lexical.as_os_str().as_bytes().to_vec()))
-}
-
-fn lexical_normalize(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if out.as_os_str().as_bytes() != b"/" {
-                    out.pop();
-                }
-            }
-            Component::Normal(part) => out.push(part),
-            Component::Prefix(_) => return None,
-        }
+    let path = base.join(rest);
+    if let Ok(relative) = path.strip_prefix(root)
+        && !relative.components().any(|c| c == Component::ParentDir)
+    {
+        let local: PathBuf = relative.components().collect();
+        return (b'R', local.into_os_string().into_vec());
     }
-    Some(out)
+    // Preserve external spellings and anchor relative paths to their caller.
+    (b'A', cwd.join(entry).into_os_string().into_vec())
 }
 
 #[cfg(test)]
@@ -615,7 +592,7 @@ mod tests {
     impl Repo {
         fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
-            let root = tmp.path().join("repo");
+            let root = tmp.path().canonicalize().unwrap().join("repo");
             let home = tmp.path().join("home");
             fs::create_dir_all(&root).unwrap();
             fs::create_dir_all(&home).unwrap();
@@ -633,8 +610,8 @@ mod tests {
         fn git(&self, cwd: &Path, args: &[&str]) -> Output {
             let mut cmd = Command::new("git");
             cmd.current_dir(cwd)
-                .env("HOME", &self.home)
-                .env("XDG_CONFIG_HOME", self.home.join(".config"))
+                .env_clear()
+                .envs(self.env())
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_TERMINAL_PROMPT", "0")
@@ -911,10 +888,15 @@ mod tests {
             "[dedupe]\nenv = [\"A=B\"]\n",
             "[dedupe]\nenv = [1]\n",
         ] {
-            repo.write("vv-pool.toml", bad.as_bytes());
+            repo.replace_config(bad.as_bytes());
+            assert!(
+                repo.git(&repo.root, &["status", "--porcelain"])
+                    .stdout
+                    .is_empty()
+            );
             assert_eq!(key(&spec), None, "config should fail: {bad:?}");
         }
-        fs::remove_file(repo.root.join("vv-pool.toml")).unwrap();
+        repo.replace_config(b"[dedupe]\nenv = [\"A\"]\n");
         assert!(is_key(&key(&spec)));
     }
 
@@ -1090,6 +1072,41 @@ mod tests {
     }
 
     #[test]
+    fn path_parent_after_symlink_is_not_a_lexical_parent() {
+        let repo = baseline_repo();
+        let tools = repo._tmp.path().join("tools");
+        fs::create_dir_all(tools.join("bin")).unwrap();
+        fs::create_dir_all(tools.join("other/child")).unwrap();
+        fs::create_dir_all(tools.join("other/bin")).unwrap();
+        symlink("other/child", tools.join("link")).unwrap();
+        let direct = tools.join("bin");
+        let indirect = tools.join("link/../bin");
+        assert_ne!(
+            direct.canonicalize().unwrap(),
+            indirect.canonicalize().unwrap()
+        );
+
+        let path_key = |entry: &Path| {
+            let mut spec = repo.spec(&repo.root, &["/bin/sh", "-c", "true"]);
+            let mut path = entry.as_os_str().to_owned();
+            path.push(":");
+            path.push(&repo.path);
+            spec.env = without_env(spec.env, "PATH");
+            spec.env.push(("PATH".into(), path));
+            key(&spec).expect("clean checkout")
+        };
+        assert_ne!(path_key(&direct), path_key(&indirect));
+        assert_ne!(path_key(&direct), path_key(&tools.join("./bin")));
+
+        symlink(&tools, repo.root.join("tools")).unwrap();
+        repo.commit("local tools link");
+        assert_ne!(
+            path_key(Path::new("tools/bin")),
+            path_key(Path::new("tools/link/../bin"))
+        );
+    }
+
+    #[test]
     fn path_changes_key_and_checkout_local_entries_normalize() {
         let repo = baseline_repo();
         let base_path = repo.path.clone();
@@ -1216,7 +1233,7 @@ mod tests {
         repo.write("sub/inside.txt", b"in\n");
         repo.commit("subdir");
 
-        let wt = repo._tmp.path().join("wt");
+        let wt = repo._tmp.path().canonicalize().unwrap().join("wt");
         let wt_str = wt.to_str().unwrap();
         repo.git(&repo.root, &["worktree", "add", "--detach", wt_str, "HEAD"]);
 
@@ -1378,12 +1395,22 @@ mod tests {
     }
 
     #[test]
-    fn permissions_and_non_utf8_paths_are_handled_as_bytes() {
+    fn non_utf8_tracked_path_and_cwd_on_supporting_filesystems() {
         let repo = baseline_repo();
         // Non-UTF-8 tracked path and cwd.
         let dir_name = os(b"dir\xff");
         let dir = repo.root.join(&dir_name);
-        fs::create_dir_all(&dir).unwrap();
+        if let Err(err) = fs::create_dir(&dir) {
+            // APFS can reject malformed UTF-8 before Git sees the path.
+            if cfg!(target_os = "macos")
+                && matches!(err.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL))
+            {
+                eprintln!("filesystem rejects non-UTF-8 names: {err}");
+                assert_eq!(key(&repo.spec(&dir, &["/bin/sh"])), None);
+                return;
+            }
+            panic!("creating non-UTF-8 directory: {err}");
+        }
         fs::write(dir.join("f.txt"), b"x").unwrap();
         repo.git(&repo.root, &["add", "-A"]);
         repo.git(

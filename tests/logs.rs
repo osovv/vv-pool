@@ -1,14 +1,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use std::{
-    fs,
-    io::Read,
-    os::unix::fs::PermissionsExt,
-    process::Stdio,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, io::Read, os::fd::AsRawFd, os::unix::fs::PermissionsExt, thread};
 use support::*;
 
 fn sh_quote(text: &str) -> String {
@@ -194,171 +187,236 @@ printf 'three\n'
     assert_eq!(tail_out.stdout_text(), "two\nthree\n");
 }
 
-#[test]
-fn slow_log_reader_does_not_block_run_completion_or_lose_bytes() {
-    let fx = Fixture::new();
-    let part1: Vec<u8> = (0..65_536u32).map(|i| ((i * 7 + 3) % 251) as u8).collect();
-    let part2: Vec<u8> = (0..65_536u32).map(|i| ((i * 11 + 5) % 251) as u8).collect();
-    let p1 = fx.io_path("part1.bin");
-    let p2 = fx.io_path("part2.bin");
-    fs::write(&p1, &part1).unwrap();
-    fs::write(&p2, &part2).unwrap();
-    let mut expected = part1.clone();
-    expected.extend_from_slice(&part2);
+fn wait_for_full_pipe(writer: &std::io::PipeWriter) {
+    let mut fd = libc::pollfd {
+        fd: writer.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    assert!(
+        wait_until(SHORT, || {
+            // SAFETY: one initialized descriptor borrowed from the live pipe.
+            let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+            assert!(
+                ready >= 0,
+                "poll failed: {}",
+                std::io::Error::last_os_error()
+            );
+            ready == 0
+        }),
+        "stdout never filled the pipe"
+    );
+}
 
-    let state = sh_quote(fx.state().to_str().unwrap());
-    let p1q = sh_quote(p1.to_str().unwrap());
-    let p2q = sh_quote(p2.to_str().unwrap());
+fn burst_script(fx: &Fixture) -> (String, Vec<u8>) {
+    let mut bytes: Vec<u8> = (0..2_097_152u32)
+        .map(|i| ((i * 7 + 3) % 251) as u8)
+        .collect();
+    let data = fx.io_path("burst.bin");
+    fs::write(&data, &bytes).unwrap();
     let content = format!(
         r#"#!/bin/sh
-state={state}
-cat {p1q}
+state={}
+data={}
+cat "$data" || exit 1
 echo ready > "$state/ready"
 i=0
-while [ ! -f "$state/release" ] && [ ! -f "$state/release-all" ]; do
+while [ ! -f "$state/release.default" ] && [ ! -f "$state/release-all" ]; do
   i=$((i+1))
-  [ "$i" -gt 3000 ] && break
+  [ "$i" -gt 3000 ] && exit 1
   sleep 0.02
 done
-cat {p2q}
-"#
+cat "$data"
+"#,
+        sh_quote(fx.state().to_str().unwrap()),
+        sh_quote(data.to_str().unwrap())
     );
-    let script = fx.write_script("slow.sh", &content);
-    let id_path = fx.io_path("slow-id");
-    let id_text = id_path.to_string_lossy().into_owned();
-    let options = ["--id-file", id_text.as_str()];
-    let mut client = fx.spawn_standalone(&script, &options, fx.work(), &[], &[]);
-    let id = wait_id_file(&id_path, SHORT);
-    assert!(wait_until(WAIT, || fx.state_file("ready").exists()));
-
-    let mut cmd = fx.command(&["logs", id.as_str(), "--follow", "--stdout"]);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut logs_child = cmd.spawn().expect("spawn slow logs reader");
-    let logs_pid = logs_child.id();
-    let logs_stdout = logs_child.stdout.take().unwrap();
-    let logs_stderr = logs_child.stderr.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let reader = thread::spawn(move || {
-        let mut stdout = logs_stdout;
-        let mut collected = Vec::new();
-        let mut chunk = [0u8; 2048];
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    collected.extend_from_slice(&chunk[..n]);
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => {
-                    let _ = tx.send(Err(error.to_string()));
-                    return;
-                }
-            }
-        }
-        let _ = tx.send(Ok(collected));
-    });
-
-    thread::sleep(Duration::from_millis(50));
-    fs::write(fx.state_file("release"), b"").unwrap();
-    let started = Instant::now();
-    let client_out = client.wait_output(WAIT);
-    assert_eq!(client_out.code, Some(0), "{}", client_out.stderr_text());
-    assert_eq!(client_out.stdout, expected);
-    assert!(client_out.stderr.is_empty());
-    assert!(started.elapsed() < WAIT, "run waited for slow reader");
-
-    let collected = match rx.recv_timeout(WAIT) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => panic!("slow reader failed: {error}"),
-        Err(error) => {
-            // SAFETY: test-owned logs process; clean up before failing.
-            unsafe {
-                libc::kill(logs_pid as i32, libc::SIGKILL);
-            }
-            panic!("slow reader did not finish: {error}");
-        }
-    };
-    let deadline = Instant::now();
-    let status = loop {
-        match logs_child.try_wait().expect("poll logs reader") {
-            Some(status) => break status,
-            None if deadline.elapsed() < SHORT => thread::sleep(Duration::from_millis(10)),
-            None => {
-                let _ = logs_child.kill();
-                panic!("logs reader process did not exit");
-            }
-        }
-    };
-    let mut err_bytes = Vec::new();
-    let mut stderr = logs_stderr;
-    stderr.read_to_end(&mut err_bytes).unwrap();
-    reader.join().expect("reader thread");
-    assert!(
-        status.success(),
-        "logs reader exited nonzero: {:?}",
-        String::from_utf8_lossy(&err_bytes)
-    );
-    assert!(
-        err_bytes.is_empty(),
-        "logs reader stderr: {}",
-        String::from_utf8_lossy(&err_bytes)
-    );
-    assert_eq!(collected, expected);
+    bytes.extend_from_within(..);
+    (fx.write_script("burst.sh", &content), bytes)
 }
 
 #[test]
-fn broken_log_pipe_and_killed_reader_do_not_cancel_run() {
+fn slow_log_reader_does_not_block_run_completion_or_lose_bytes() {
     let fx = Fixture::new();
+    let (script, expected) = burst_script(&fx);
+    let path = fx.io_path("slow-id");
+    let mut client = fx.spawn_standalone(
+        &script,
+        &["--id-file", path.to_str().unwrap()],
+        fx.work(),
+        &[],
+        &[],
+    );
+    let id = wait_id_file(&path, SHORT);
+    assert!(wait_until(WAIT, || fx.state_file("ready").exists()));
+    let (mut logs, mut pipe, writer) =
+        fx.spawn_piped(&["logs", &id, "--follow", "--stdout"], fx.work());
+    wait_for_full_pipe(&writer);
+    drop(writer);
+    fx.release("default");
+    let out = client.wait_output(WAIT);
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    assert_eq!(out.stdout, expected);
+    assert!(out.stderr.is_empty());
+    assert_eq!(find_run(&fx, &id).unwrap()["status"], "succeeded");
+    assert!(
+        logs.is_running(),
+        "reader exited before we drained its pipe"
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).unwrap();
+        tx.send(bytes).unwrap();
+    });
+    let out = logs.wait_output(WAIT);
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        rx.recv_timeout(SHORT).expect("reader never saw EOF"),
+        expected
+    );
+    reader.join().unwrap();
+}
+
+#[test]
+fn sigint_detaches_client_with_blocked_stdout_without_draining() {
+    let fx = Fixture::new();
+    let (script, _) = burst_script(&fx);
+    let path = fx.io_path("blocked-id");
+    let (mut client, pipe, writer) = fx.spawn_piped(
+        &[
+            "--id-file",
+            path.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            &script,
+        ],
+        fx.work(),
+    );
+    let id = wait_id_file(&path, SHORT);
+    wait_for_full_pipe(&writer);
+    assert!(wait_until(WAIT, || fx.state_file("ready").exists()));
+    assert!(client.is_running());
+    client.send_signal(libc::SIGINT);
+    assert_eq!(client.wait_status(SHORT).code(), Some(130));
+    drop(pipe);
+    wait_run(&fx, &id, |row| row["status"] == "cancelled", WAIT);
+}
+
+fn check_prefix(pipe: &mut std::io::PipeReader, prefix: &[u8]) {
+    let mut bytes = vec![0; prefix.len()];
+    for byte in &mut bytes {
+        let mut fd = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized descriptor borrowed from the live pipe.
+        assert_eq!(
+            unsafe { libc::poll(&mut fd, 1, SHORT.as_millis() as i32) },
+            1
+        );
+        pipe.read_exact(std::slice::from_mut(byte)).unwrap();
+    }
+    assert_eq!(bytes, prefix);
+}
+
+#[test]
+fn broken_client_and_log_pipes_leave_late_shared_subscriber_and_replay_intact() {
+    let fx = Fixture::new();
+    let repo = fx.init_repo("disconnect");
     let state = sh_quote(fx.state().to_str().unwrap());
     let content = format!(
         r#"#!/bin/sh
 state={state}
-printf 'first\n'
-echo ready > "$state/ready"
+echo 'start binary' >> "$state/events"
+printf 'first\000\377\n'
+printf 'err\200\000' >&2
 i=0
-while [ ! -f "$state/release" ] && [ ! -f "$state/release-all" ]; do
+while [ ! -f "$state/release.default" ] && [ ! -f "$state/release-all" ]; do
   i=$((i+1))
-  [ "$i" -gt 3000 ] && break
+  [ "$i" -gt 3000 ] && exit 1
   sleep 0.02
 done
-printf 'second\n'
+printf 'second\376\000'
+i=0
+while [ ! -f "$state/release.finish" ] && [ ! -f "$state/release-all" ]; do
+  i=$((i+1))
+  [ "$i" -gt 3000 ] && exit 1
+  sleep 0.02
+done
+printf '\377end\n' >&2
+printf 'last\n'
 "#
     );
     let script = fx.write_script("disconnect.sh", &content);
-    let id_path = fx.io_path("disconnect-id");
-    let id_text = id_path.to_string_lossy().into_owned();
-    let options = ["--id-file", id_text.as_str()];
-    let mut client = fx.spawn_standalone(&script, &options, fx.work(), &[], &[]);
-    let id = wait_id_file(&id_path, SHORT);
-    assert!(wait_until(WAIT, || fx.state_file("ready").exists()));
-
-    let mut pipeline = fx.spawn_shell(
-        "\"$1\" logs \"$2\" --follow --stdout | head -c 1 >/dev/null",
-        &[BIN, id.as_str()],
+    let path = fx.io_path("disconnect-id");
+    let (mut first, mut pipe, writer) = fx.spawn_piped(
+        &[
+            "--dedupe",
+            "--id-file",
+            path.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            &script,
+        ],
+        &repo,
     );
-    let mut reader = fx.spawn(&["logs", id.as_str(), "--follow"], None, &[]);
-    thread::sleep(Duration::from_millis(150));
-    assert!(reader.is_running(), "logs reader should be waiting");
+    drop(writer);
+    let id = wait_id_file(&path, SHORT);
+    let prefix = b"first\0\xff\n";
+    let err_prefix = b"err\x80\0";
+    check_prefix(&mut pipe, prefix);
+    assert!(wait_until(SHORT, || fs::read(first.stderr_path()).unwrap()
+        == err_prefix));
+
+    let late_id = fx.io_path("late-id");
+    let mut late = fx.spawn_dedupe(
+        &script,
+        &["--id-file", late_id.to_str().unwrap()],
+        &repo,
+        &[],
+        &[],
+    );
+    assert_eq!(wait_id_file(&late_id, SHORT), id);
+    assert!(wait_until(SHORT, || fs::read(late.stdout_path()).unwrap()
+        == prefix
+        && fs::read(late.stderr_path()).unwrap() == err_prefix));
+    let (mut logs, mut log_pipe, writer) =
+        fx.spawn_piped(&["logs", &id, "--follow", "--stdout"], fx.work());
+    drop(writer);
+    check_prefix(&mut log_pipe, prefix);
+    let mut reader = fx.spawn(&["logs", &id, "--follow"], None, &[]);
+    assert!(wait_until(SHORT, || fs::read(reader.stdout_path())
+        .unwrap()
+        == prefix));
+    assert!(reader.is_running());
     reader.kill();
-    fs::write(fx.state_file("release"), b"").unwrap();
-
-    let client_out = client.wait_output(WAIT);
-    assert_eq!(client_out.code, Some(0), "{}", client_out.stderr_text());
-    assert_eq!(client_out.stdout_text(), "first\nsecond\n");
-
-    let pipeline_out = pipeline.wait_output(WAIT);
-    assert!(
-        pipeline_out.code.is_some(),
-        "logs pipeline should finish, code={:?} signal={:?}",
-        pipeline_out.code,
-        pipeline_out.signal
-    );
-
-    let full = fx.run(&["logs", id.as_str(), "--stdout"], None, &[]);
+    drop(pipe);
+    drop(log_pipe);
+    fx.release("default");
+    for proc in [&mut first, &mut logs] {
+        assert_eq!(proc.wait_status(WAIT).code(), Some(141));
+    }
+    assert!(late.is_running());
+    assert_eq!(find_run(&fx, &id).unwrap()["status"], "running");
+    fx.release("finish");
+    let out = late.wait_output(WAIT);
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    let stdout = b"first\0\xff\nsecond\xfe\0last\n";
+    let stderr = b"err\x80\0\xffend\n";
+    assert_eq!(out.stdout, stdout);
+    assert_eq!(out.stderr, stderr);
+    let full = fx.run(&["logs", &id], None, &[]);
     assert_eq!(full.code, Some(0), "{}", full.stderr_text());
-    assert_eq!(full.stdout_text(), "first\nsecond\n");
+    assert_eq!(full.stdout, stdout);
+    assert_eq!(full.stderr, stderr);
+    assert_eq!(fx.started_marks(), ["binary"]);
     let row = wait_run(&fx, &id, |row| row["status"] == "succeeded", WAIT);
-    assert_eq!(row["requests"], 1);
+    assert_eq!(row["requests"], 2);
+    assert_eq!(row["accepted"], 1);
 }
 
 #[test]
