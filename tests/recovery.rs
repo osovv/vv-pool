@@ -28,8 +28,21 @@ fn reply(stream: UnixStream) -> String {
 #[test]
 fn incomplete_connections_do_not_drop_the_queue_or_split_a_request() {
     use std::io::{ErrorKind, Read};
-    let fx = Fixture::new();
+    let fx = Fixture::with_concurrency(1);
     let mut daemon = coordinator(&fx);
+    let script = fx.barrier_script("connections.sh");
+    let mut first = fx.spawn_standalone(&script, &[], fx.work(), &[("VV_MARK", "first")], &[]);
+    assert!(wait_until(SHORT, || fx.started_count() == 1));
+    let file = fx.io_path("queued");
+    let mut second = fx.spawn_standalone(
+        &script,
+        &["--id-file", file.to_str().unwrap()],
+        fx.work(),
+        &[("VV_MARK", "second")],
+        &[],
+    );
+    let id = wait_id_file(&file, SHORT);
+    wait_run(&fx, &id, |row| row["status"] == "queued", SHORT);
     for _ in 0..5 {
         drop(send_line(&fx, b"\"Pi"));
     }
@@ -50,6 +63,13 @@ fn incomplete_connections_do_not_drop_the_queue_or_split_a_request() {
     assert_eq!(reply(stream), "ok");
     assert!(daemon.is_running());
     assert_eq!(reply(send_line(&fx, b"\"Ping\"\n")), "ok");
+    assert_eq!(find_run(&fx, &id).unwrap()["status"], "queued");
+    fx.release("first");
+    assert!(first.wait_output(SHORT).success());
+    fx.release("second");
+    assert!(second.wait_output(SHORT).success());
+    assert_eq!(fx.started_marks(), ["first", "second"]);
+    assert_eq!(fx.peak(), 1);
 }
 
 #[test]
@@ -261,8 +281,19 @@ fn lost_submit_reply_and_coordinator_crash_do_not_replay_the_request() {
     }}))
     .unwrap();
     submit.push(b'\n');
-    drop(send_line(&fx, &submit));
-    assert!(wait_until(SHORT, || fx.started_count() == 1));
+    // Drop an unread *reply*, not a connection that may still be in the
+    // listener backlog. A successful socket write alone proves no admission.
+    let unread = send_line(&fx, &submit);
+    assert!(
+        wait_until(SHORT, || path.with_extension("json").exists()),
+        "no durable request mapping"
+    );
+    drop(unread);
+    assert!(
+        wait_until(SHORT, || fx.started_count() == 1),
+        "accepted command did not start: {:?}",
+        runs_list(&fx)
+    );
     let mapping = || {
         serde_json::from_slice::<String>(&fs::read(path.with_extension("json")).unwrap()).unwrap()
     };
