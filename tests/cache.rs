@@ -252,9 +252,12 @@ fn cancelled_or_stale_refresh_supersedes_a_cached_pass() {
         assert!(start("original", "0").wait_output(WAIT).success());
         assert!(start("cached", "0").wait_output(WAIT).success());
         assert_eq!(fx.started_count(), 1);
+        let original = wait_id_file(&path, SHORT);
+        fs::remove_file(&path).unwrap();
         let mut refresh = start("refresh", "1");
         assert!(wait_until(WAIT, || fx.started_count() == 2));
         let id = wait_id_file(&path, SHORT);
+        assert_ne!(id, original);
         if reason == "cancelled" {
             assert!(fx.run(&["cancel", &id], None, &[]).success());
         } else {
