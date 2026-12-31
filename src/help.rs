@@ -78,8 +78,8 @@ Examples:
   VV_POOL_HOME="$HOME/test-pool" vv-pool paths
 
 Exit: 0 prints the resolved locations, not a check that they exist or that
-a coordinator is running. An unset, empty or relative HOME without an override,
-or an empty or relative VV_POOL_HOME, returns 125.
+a coordinator is running. Missing or invalid roots return 125. This report
+requires an absolute UTF-8 path in VV_POOL_HOME or, when unset, HOME.
 See also: status for active work, runs for history."#;
 
 pub const STATUS: &str = r#"Each row is one run, not one caller. REQUESTS counts subscriptions, not

@@ -576,21 +576,20 @@ exit "${VV_CODE:-0}"
 }
 
 impl Fixture {
-    fn cleanup_cli<S: AsRef<OsStr>>(&self, args: &[S], timeout: Duration) -> Option<CmdOutput> {
-        let mut proc = self.spawn(args, None, &[]);
-        if proc.wait_timeout(timeout).is_some() {
+    fn cleanup_cli(&self, root: &Path, args: &[&str]) -> Option<CmdOutput> {
+        let mut cmd = self.command(args);
+        cmd.env("VV_POOL_HOME", root);
+        let mut proc = self.capture(cmd, None);
+        if proc.wait_timeout(Duration::from_secs(2)).is_some() {
             Some(proc.wait_output(Duration::ZERO))
         } else {
             proc.kill();
             None
         }
     }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
+    pub(super) fn cleanup_pool(&self, root: &Path) {
         let _ = fs::write(self.state.join("release-all"), b"");
-        let runs_dir = self.home.join("runs");
+        let runs_dir = root.join("runs");
         let has_active = fs::read_dir(&runs_dir)
             .map(|entries| {
                 entries.flatten().any(|entry| {
@@ -602,7 +601,7 @@ impl Drop for Fixture {
             })
             .unwrap_or(false);
         if has_active
-            && let Some(out) = self.cleanup_cli(&["runs", "--json"], Duration::from_secs(2))
+            && let Some(out) = self.cleanup_cli(root, &["runs", "--json"])
             && out.success()
             && let Ok(value) = serde_json::from_slice::<Value>(&out.stdout)
             && let Some(rows) = value["runs"].as_array()
@@ -612,11 +611,22 @@ impl Drop for Fixture {
                 if matches!(status, "running" | "queued" | "stopping")
                     && let Some(id) = row["id"].as_str()
                 {
-                    let _ = self.cleanup_cli(&["cancel", id], Duration::from_secs(2));
+                    let _ = self.cleanup_cli(root, &["cancel", id]);
                 }
             }
-            thread::sleep(Duration::from_millis(80));
+            wait_until(Duration::from_secs(3), || {
+                fs::read_dir(&runs_dir).is_ok_and(|runs| {
+                    runs.flatten()
+                        .all(|run| run.path().join("result.json").exists())
+                })
+            });
         }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.cleanup_pool(&self.home);
         let _ = (&self.home_tmp, &self.work_tmp);
     }
 }

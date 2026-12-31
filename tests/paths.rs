@@ -12,6 +12,16 @@ fn sandbox() -> tempfile::TempDir {
         .unwrap()
 }
 
+// Tear down the real discovery root before removing the temporary HOME.
+struct ProfileHome<'a>(&'a Fixture, tempfile::TempDir);
+
+impl Drop for ProfileHome<'_> {
+    fn drop(&mut self) {
+        self.0
+            .cleanup_pool(&self.1.path().join(".local/share/vv-pool"));
+    }
+}
+
 fn client(fx: &Fixture, home: &Path, profile: &str) -> Command {
     let mut cmd = fx.command::<&str>(&[]);
     cmd.env_remove("VV_POOL_HOME").env("HOME", home);
@@ -36,6 +46,28 @@ fn config(home: &Path, limit: usize) {
         format!("[pool]\nconcurrency={limit}\n"),
     )
     .unwrap();
+}
+
+#[test]
+fn paths_cannot_report_ambiguous_non_utf8_roots() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let tmp = sandbox();
+    for suffix in [0xfe, 0xff] {
+        let root = tmp.path().join(OsStr::from_bytes(&[suffix]));
+        for variable in ["HOME", "VV_POOL_HOME"] {
+            for args in [&["paths", "--json"][..], &["paths"][..]] {
+                let out = Command::new(BIN)
+                    .env_clear()
+                    .env(variable, &root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(125), "{out:?}");
+                assert!(out.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&out.stderr).contains("UTF-8"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -126,8 +158,8 @@ fn paths_is_read_only_and_invalid_roots_never_fall_back() {
 #[test]
 fn callers_with_distinct_xdg_roots_observe_one_fifo_and_preserve_child_environment() {
     let fx = Fixture::new();
-    let home = sandbox();
-    let home = home.path();
+    let tmp = ProfileHome(&fx, sandbox());
+    let home = tmp.1.path();
     config(home, 2);
     let a = fx.init_repo("left");
     let b = fx.worktree_add(&a, "right", "HEAD");
@@ -176,8 +208,8 @@ exec /bin/sh "$1""#;
 fn worktrees_share_live_checks_history_and_cache_but_not_explicit_pools() {
     for profiles in [["a", "b"], ["b", "a"]] {
         let fx = Fixture::new();
-        let tmp = sandbox();
-        let home = tmp.path();
+        let tmp = ProfileHome(&fx, sandbox());
+        let home = tmp.1.path();
         config(home, 1);
         let left = fx.init_repo("left");
         let right = fx.worktree_add(&left, "right", "HEAD");
@@ -186,7 +218,7 @@ fn worktrees_share_live_checks_history_and_cache_but_not_explicit_pools() {
             let file = fx.io_path(name);
             let mut cmd = client(&fx, home, profile);
             if isolated {
-                cmd.env("VV_POOL_HOME", home.join("private"));
+                cmd.env("VV_POOL_HOME", fx.home());
             }
             cmd.current_dir(repo)
                 .env("VV_MARK", name)
@@ -240,10 +272,26 @@ fn worktrees_share_live_checks_history_and_cache_but_not_explicit_pools() {
 }
 
 #[test]
+fn teardown_releases_discovery_work_before_removing_home() {
+    let fx = Fixture::new();
+    let tmp = sandbox();
+    let root = tmp.path().join(".local/share/vv-pool");
+    let mut launch = client(&fx, tmp.path(), "test");
+    launch.args(["--", "/bin/sh", "-c", "echo ready > ready; exec sleep 15"]);
+    let mut active = fx.capture(launch, None);
+    assert!(wait_until(WAIT, || fx.work().join("ready").exists()));
+    fx.cleanup_pool(&root);
+    assert_eq!(active.wait_output(SHORT).code, Some(143));
+    let mut observer = client(&fx, tmp.path(), "other");
+    observer.arg("status");
+    assert_eq!(json(&fx, observer)["runs"], serde_json::json!([]));
+}
+
+#[test]
 fn declared_xdg_inputs_separate_checks_but_not_capacity() {
     let fx = Fixture::new();
-    let home = sandbox();
-    let home = home.path();
+    let tmp = ProfileHome(&fx, sandbox());
+    let home = tmp.1.path();
     config(home, 1);
     let repo = fx.init_repo("inputs");
     fs::write(

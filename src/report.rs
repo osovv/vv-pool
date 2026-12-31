@@ -189,6 +189,9 @@ pub fn paths(json_output: bool) -> anyhow::Result<()> {
     };
     let cache = cache.as_ref().unwrap_or(&data);
     let socket = data.join(SOCKET);
+    // Both layouts derive every field from the same root. Do not silently
+    // collapse two different byte paths to the same replacement text or null.
+    anyhow::ensure!(data.to_str().is_some(), "paths requires a UTF-8 pool root");
     let human = format!(
         "mode: {mode}\nconfig: {}\ndata: {}\ncache: {}\nsocket: {}",
         config.display(),
@@ -197,8 +200,8 @@ pub fn paths(json_output: bool) -> anyhow::Result<()> {
         socket.display()
     );
     let value = json!({
-        "version":1,"mode":mode,"config":config.to_str(),"data":data.to_str(),
-        "cache":cache.to_str(),"socket":socket.to_str()
+        "version": 1, "mode": mode, "config": config, "data": data,
+        "cache": cache, "socket": socket
     });
     emit(json_output, &value, &human)
 }

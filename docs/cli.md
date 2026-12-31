@@ -135,7 +135,8 @@ them from a command that used the same exit code.
 Run `vv-pool paths` in each terminal, or `vv-pool paths --json` for a
 version 1 object with `mode`, `config`, `data`, `cache` and `socket`.
 This prints the selected locations without creating directories, reading
-settings or contacting a coordinator. Use `status` to see active work.
+settings or contacting a coordinator. `paths` returns 125 rather than
+printing an ambiguous non-UTF-8 path. Use `status` to see active work.
 
 By default, one trusted user with the same absolute `HOME` on one machine
 shares a pool. Application-specific `XDG_*` variables do not select it.
