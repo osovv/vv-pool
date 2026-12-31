@@ -26,6 +26,24 @@ fn reply(stream: UnixStream) -> String {
 }
 
 #[test]
+fn failed_restart_cannot_leave_queued_waiter_blocked_on_a_slot_io_error() {
+    let fx = Fixture::new();
+    unfinished(&fx, "", false);
+    let dir = fx.home().join("runs").join(LOST);
+    fs::remove_file(dir.join("slot")).unwrap();
+    fs::create_dir(dir.join("slot")).unwrap(); // Opening as a lock file fails even as root.
+    fs::remove_file(dir.join("intent")).unwrap();
+    let run =
+        json!({"id":LOST,"command":"sh","key":null,"created_ms":1,"started_ms":null,"requests":1});
+    fs::write(dir.join("run.json"), run.to_string()).unwrap();
+    fs::write(fx.home().join("config.toml"), "[pool]\nconcurrency=0\n").unwrap();
+    let mut observer = fx.spawn(&["wait", LOST], None, &[]);
+    let out = observer.wait_output(SHORT);
+    assert_eq!(out.code, Some(125));
+    assert!(out.stderr_text().contains("coordinator unavailable"));
+}
+
+#[test]
 fn failed_coordinator_restart_does_not_detach_a_live_owner() {
     let fx = Fixture::new();
     let mut daemon = coordinator(&fx);

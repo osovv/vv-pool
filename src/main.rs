@@ -113,7 +113,7 @@ fn watch(root: &Path, dir: &Path) -> Arc<AtomicBool> {
                 && send(&root, &Message::Ping).is_err()
                 // A live supervisor can finish without a coordinator. Keep
                 // its client lease even when new admission is unavailable.
-                && matches!(lock(&dir.join("slot")), Ok(Some(_)))
+                && !matches!(lock(&dir.join("slot")), Ok(None))
                 && !dir.join("result.json").exists()
             {
                 stop.store(true, Ordering::Relaxed);
